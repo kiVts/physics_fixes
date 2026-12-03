@@ -17,6 +17,10 @@ FetchContent_Declare(libdeflate GIT_REPOSITORY https://github.com/ebiggers/libde
 FetchContent_MakeAvailable(libdeflate)
 
 swml_add_mod(physics_fixes SOURCES
+  src/fast_format.cpp
+  src/mp_desync.cpp
+  src/connector_log.cpp
+  src/seat_pin.cpp
   src/network_hooks.cpp
   src/catchup_skip.cpp
   src/body_contain.cpp
@@ -74,6 +78,9 @@ swml_add_mod(physics_fixes SOURCES
   src/pose_cache.cpp
   src/event_guard.cpp
   src/ai_rays.cpp
+  src/fallen_trees.cpp
+  src/server_event_ring.cpp
+  src/addon_api.cpp
 )
 target_include_directories(physics_fixes PRIVATE src)
 target_link_libraries(physics_fixes PRIVATE libdeflate_static)

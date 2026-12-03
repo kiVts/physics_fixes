@@ -3,6 +3,7 @@
 #include "mt_settings.h"
 #include "phys_pool.h"
 
+#include "bullet_rtti.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
@@ -18,6 +19,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+bool addon_parallel_suspended(int phase); // addon_api.cpp
 
 namespace {
 
@@ -196,7 +199,8 @@ std::atomic<void*> g_last_pair_cache{nullptr};
 void __fastcall dispatch_all_detour(void* dispatcher, void* pair_cache, const void* info, void* dispatcher2)
 {
     if (GetCurrentThreadId() == world_physics_thread()) g_last_pair_cache.store(pair_cache, std::memory_order_relaxed);
-    if (g_threads <= 0 || GetCurrentThreadId() != world_physics_thread() || g_parallel.load()) {
+    // addon_parallel_suspended: an addon script asked for the game's own path for a while (addon_api.cpp)
+    if (g_threads <= 0 || GetCurrentThreadId() != world_physics_thread() || g_parallel.load() || addon_parallel_suspended(1)) {
         g_dispatch_all(dispatcher, pair_cache, info, dispatcher2);
         return;
     }
@@ -243,6 +247,7 @@ void __fastcall dispatch_all_detour(void* dispatcher, void* pair_cache, const vo
 } // namespace
 
 bool mt_dispatch_active() { return g_parallel.load(std::memory_order_relaxed); }
+bool mt_dispatch_enabled() { return g_threads > 0; } // addon_api.cpp
 bool mt_is_worker() { return tl_worker; }
 void* mt_last_pair_cache() { return g_last_pair_cache.load(std::memory_order_relaxed); }
 
@@ -271,11 +276,15 @@ bool install()
         swlog("parallel: off (threads=%d, %d logical processors)", threads, hw);
         return true;
     }
-    if (!hook_game(kGetNewManifold, reinterpret_cast<void*>(&get_new_manifold_detour), reinterpret_cast<void**>(&g_get_new_manifold)) ||
-        !hook_game(kReleaseManifold, reinterpret_cast<void*>(&release_manifold_detour), reinterpret_cast<void**>(&g_release_manifold)) ||
-        !hook_game(kAllocAlgorithm, reinterpret_cast<void*>(&alloc_algorithm_detour), reinterpret_cast<void**>(&g_alloc_algorithm)) ||
-        !hook_game(kFreeAlgorithm, reinterpret_cast<void*>(&free_algorithm_detour), reinterpret_cast<void**>(&g_free_algorithm)) ||
-        !hook_game(kDispatchAll, reinterpret_cast<void*>(&dispatch_all_detour), reinterpret_cast<void**>(&g_dispatch_all)))
+    constexpr const char* kDispatcher = "btCollisionDispatcher";
+    if (!bullet_all_found({{kGetNewManifold, kDispatcher, 2}, {kReleaseManifold, kDispatcher, 3}, {kAllocAlgorithm, kDispatcher, 13},
+                           {kFreeAlgorithm, kDispatcher, 14}, {kDispatchAll, kDispatcher, 7}}))
+        return false;
+    if (!hook_bullet(kGetNewManifold, "btCollisionDispatcher", 2, reinterpret_cast<void*>(&get_new_manifold_detour), reinterpret_cast<void**>(&g_get_new_manifold)) ||
+        !hook_bullet(kReleaseManifold, "btCollisionDispatcher", 3, reinterpret_cast<void*>(&release_manifold_detour), reinterpret_cast<void**>(&g_release_manifold)) ||
+        !hook_bullet(kAllocAlgorithm, "btCollisionDispatcher", 13, reinterpret_cast<void*>(&alloc_algorithm_detour), reinterpret_cast<void**>(&g_alloc_algorithm)) ||
+        !hook_bullet(kFreeAlgorithm, "btCollisionDispatcher", 14, reinterpret_cast<void*>(&free_algorithm_detour), reinterpret_cast<void**>(&g_free_algorithm)) ||
+        !hook_bullet(kDispatchAll, "btCollisionDispatcher", 7, reinterpret_cast<void*>(&dispatch_all_detour), reinterpret_cast<void**>(&g_dispatch_all)))
         return false;
     swlog("parallel: collision pairs on %d threads (%d logical processors), min %d pairs per dispatch (\"parallel 5s\" lines)",
           g_threads + 1, hw, g_min_pairs);

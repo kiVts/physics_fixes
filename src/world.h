@@ -42,6 +42,8 @@ bool puppet_ghosts_on();
 // The local (non-puppet) characters seen by the last scan: -1 unknown (cull off, host, scan failed), 0 none,
 // 1 all seated, 2 at least one not seated.
 int puppet_local_state();
+// This PC's own character's speed (m/s) at the last scan, -1 unknown (cull off, host, no own character, unreadable).
+float puppet_own_speed();
 
 // The multiplayer work inside the physics step, in network_fixes (network_hooks.cpp here calls it).
 void touch_step_begin(const void* world);
@@ -50,6 +52,9 @@ void network_step_end(const void* world, double fixed, int steps);
 
 // Client catch-up physics skip (catchup_skip.cpp): census.cpp asks before every stepSimulation; true = don't step.
 bool catchup_skip_step(const void* world);
+// After catchup_skip_step said "step": whether it already ran puppet_step_begin for this step (then census skips it).
+bool catchup_scanned_this_step();
+bool catchup_refine_ok(); // physics thread: may network_fixes' finer push steps run (false while far behind)
 
 // World sanity watch (sanity.cpp); census.cpp calls it after every stepSimulation.
 void sanity_after_step(const void* world);
@@ -71,6 +76,9 @@ constexpr int kMaxPlayers = 64;
 int players_snapshot(double out[][3], int max, int* remote = nullptr); // count; -1 = none known
 int player_ring(const double pos[3]); // ring of the nearest player, -1 = no player known
 void lod_step_begin(const void* world);
+// Dedicated server: the world's dispatcher gets narrowphase's near callback (narrowphase.cpp). Physics thread, before
+// the step (census.cpp).
+void narrowphase_step_begin(void* world);
 // Narrowphase (any thread during the step): a pair with a far seated crew body ([lod] crew=1).
 bool lod_skip_pair(const void* a, const void* b);
 void lod_note_cleared();

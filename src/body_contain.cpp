@@ -16,6 +16,8 @@ constexpr uintptr_t kTest = 0x14048e810;
 constexpr uint8_t kRunBytes[7] = {0x45, 0x33, 0xD2, 0x44, 0x89, 0x55, 0x90};       // xor r10d,r10d; mov [rbp-0x70],r10d
 constexpr uint8_t kExitBytes[8] = {0x48, 0x8B, 0x7D, 0xB8, 0x4C, 0x8B, 0x75, 0x98}; // mov rdi,[rbp-0x48]; mov r14,[rbp-0x68]
 constexpr int kCheckEvery = 64;
+constexpr uintptr_t kVehicleFn = 0x140549240; // the function holding the loop (dedicated server: find_server_sites)
+size_t g_res = 0x14b8;
 
 using Test_t = char(__fastcall*)(const uint8_t* shape, const double* point, float* value, uint32_t* cell);
 Test_t g_test = nullptr;
@@ -165,13 +167,13 @@ int run_impl(uint8_t* sim)
             [&](uint32_t ai, uint32_t bi, float value, uint32_t cell) {
                 uint8_t* a = const_cast<uint8_t*>(static_cast<const uint8_t*>(g_bodies[ai].p));
                 const uint8_t* b = static_cast<const uint8_t*>(g_bodies[bi].p);
-                wr<uint64_t>(a, 0x14b8, cell_entry(b, cell));
-                wr<float>(a, 0x14c0, value);
+                wr<uint64_t>(a, g_res, cell_entry(b, cell));
+                wr<float>(a, g_res + 8, value);
                 float v[3];
                 velocity(a, b, v);
-                wr<float>(a, 0x14c4, v[0]), wr<float>(a, 0x14c8, v[1]), wr<float>(a, 0x14cc, v[2]);
+                wr<float>(a, g_res + 0xc, v[0]), wr<float>(a, g_res + 0x10, v[1]), wr<float>(a, g_res + 0x14, v[2]);
             },
-            [&](uint32_t ai) { wr<uint64_t>(const_cast<void*>(g_bodies[ai].p), 0x14b8, 0); });
+            [&](uint32_t ai) { wr<uint64_t>(const_cast<void*>(g_bodies[ai].p), g_res, 0); });
     }
     LARGE_INTEGER t1;
     QueryPerformanceCounter(&t1);
@@ -228,10 +230,10 @@ void after_impl(const uint8_t* sim)
     for (size_t i = 0; i < g_bodies.size(); i++) {
         const uint8_t* a = static_cast<const uint8_t*>(g_bodies[i].p);
         const Answer& x = g_answer[i];
-        uint64_t entry = rd<uint64_t>(a, 0x14b8);
-        bool same = x.found ? entry == x.entry && memcmp(a + 0x14c4, x.v, sizeof x.v) == 0 : entry == 0;
+        uint64_t entry = rd<uint64_t>(a, g_res);
+        bool same = x.found ? entry == x.entry && memcmp(a + g_res + 0xc, x.v, sizeof x.v) == 0 : entry == 0;
         if (same) {
-            if (x.found && rd<uint32_t>(a, 0x14c0) != *reinterpret_cast<const uint32_t*>(&x.value)) value_moved = true;
+            if (x.found && rd<uint32_t>(a, g_res + 8) != *reinterpret_cast<const uint32_t*>(&x.value)) value_moved = true;
             continue;
         }
         // Grid or data? Re-read everything now and ask both the full walk and the grid about this body.
@@ -265,8 +267,8 @@ void after_impl(const uint8_t* sim)
         }
         swlog("body contain: self-check differs from the game's loop at body %zu of %zu (%p, id %u): game entry %p value %g "
               "velocity (%g %g %g), grid %s entry %p value %g velocity (%g %g %g); grid off for this session",
-              i, g_bodies.size(), a, g_bodies[i].id, reinterpret_cast<void*>(entry), rd<float>(a, 0x14c0), rd<float>(a, 0x14c4),
-              rd<float>(a, 0x14c8), rd<float>(a, 0x14cc), x.found ? "found" : "none", reinterpret_cast<void*>(x.entry), x.value, x.v[0],
+              i, g_bodies.size(), a, g_bodies[i].id, reinterpret_cast<void*>(entry), rd<float>(a, g_res + 8), rd<float>(a, g_res + 0xc),
+              rd<float>(a, g_res + 0x10), rd<float>(a, g_res + 0x14), x.found ? "found" : "none", reinterpret_cast<void*>(x.entry), x.value, x.v[0],
               x.v[1], x.v[2]);
         return;
     }
@@ -318,7 +320,7 @@ uint8_t* alloc_near(uintptr_t target, size_t size)
 
 void put64(uint8_t* at, uint64_t v) { memcpy(at, &v, 8); }
 
-size_t make_run_stub(uint8_t* m)
+size_t make_run_stub(uint8_t* m, uintptr_t done, uintptr_t resume, bool server)
 {
     uint8_t c[] = {
         0x4C, 0x89, 0xE9,                   // mov rcx, r13
@@ -336,13 +338,21 @@ size_t make_run_stub(uint8_t* m)
         0xFF, 0xE0,                         // jmp rax
     };
     put64(c + 9, reinterpret_cast<uint64_t>(&body_contain_run));
-    put64(c + 29, live(kZoneEnd));
-    put64(c + 48, live(kResumeOrig));
-    memcpy(m, c, sizeof c);
-    return sizeof c;
+    put64(c + 29, done);
+    put64(c + 48, resume);
+    if (!server) {
+        memcpy(m, c, sizeof c);
+        return sizeof c;
+    }
+    // the server's original path: mov rcx, r13 before the jump back
+    memcpy(m, c, 46);
+    const uint8_t set_rcx[3] = {0x4C, 0x89, 0xE9};
+    memcpy(m + 46, set_rcx, sizeof set_rcx);
+    memcpy(m + 49, c + 46, sizeof c - 46);
+    return sizeof c + sizeof set_rcx;
 }
 
-size_t make_exit_stub(uint8_t* m)
+size_t make_exit_stub(uint8_t* m, uintptr_t resume)
 {
     uint8_t c[] = {
         0x4C, 0x89, 0xE9,                   // mov rcx, r13
@@ -356,7 +366,7 @@ size_t make_exit_stub(uint8_t* m)
         0xFF, 0xE0,                         // jmp rax
     };
     put64(c + 9, reinterpret_cast<uint64_t>(&body_contain_after));
-    put64(c + 33, live(kResumeExit));
+    put64(c + 33, resume);
     memcpy(m, c, sizeof c);
     return sizeof c;
 }
@@ -378,13 +388,78 @@ bool patch_jump(uintptr_t site, const uint8_t* stub, size_t len)
     return true;
 }
 
+const uint8_t* find_once(const uint8_t* from, const uint8_t* to, const uint8_t* what, size_t n)
+{
+    const uint8_t* hit = nullptr;
+    for (const uint8_t* q = from; q + n <= to; q++)
+        if (!memcmp(q, what, n)) {
+            if (hit) return nullptr;
+            hit = q;
+        }
+    return hit;
+}
+
+// Dedicated server: the run and exit sites in the server's vehicle function, and the result fields' offset.
+bool find_server_sites(uintptr_t fn, uintptr_t* run_site, uintptr_t* exit_site)
+{
+    DWORD64 image = 0;
+    const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(fn, &image, nullptr);
+    if (!rf || image + rf->BeginAddress != fn) return false;
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(fn);
+    const uint8_t* e = reinterpret_cast<const uint8_t*>(image + rf->EndAddress);
+    static const uint8_t run[] = {0x45, 0x33, 0xD2, 0x44, 0x89, 0x55, 0x90, 0x44, 0x8B, 0x81, 0x30, 0x03, 0x00, 0x00};
+    const uint8_t* r = find_once(b, e, run, sizeof run);
+    if (!r) return false;
+    // the loop's end: inc r10d; mov [rbp-0x70],r10d; cmp r10d,r8d; jb <into the loop>; then the exit site's reloads
+    static const uint8_t end[] = {0x41, 0xFF, 0xC2, 0x44, 0x89, 0x55, 0x90, 0x45, 0x3B, 0xD0, 0x0F, 0x82};
+    const uint8_t* x = find_once(r, e, end, sizeof end);
+    if (!x || x + sizeof end + 4 + sizeof kExitBytes > e) return false;
+    int32_t rel = 0;
+    memcpy(&rel, x + sizeof end, 4);
+    const uint8_t* back = x + sizeof end + 4 + rel;
+    const uint8_t* ex = x + sizeof end + 4;
+    if (back <= r || back >= x || memcmp(ex, kExitBytes, sizeof kExitBytes) != 0) return false;
+    // "a +RES = 0": mov qword [rsi+RES], 0
+    static const uint8_t clear[] = {0x48, 0xC7, 0x86};
+    const uint8_t* c = find_once(r, x, clear, sizeof clear);
+    if (!c) return false;
+    uint32_t res = 0, zero = 1;
+    memcpy(&res, c + 3, 4);
+    memcpy(&zero, c + 7, 4);
+    if (zero != 0 || res < 0x800 || res > 0x4000) return false;
+    // its value and velocity at +8 / +0xc.. (movss [rsi+RES+8], xmm0 / [rsi+RES+0xc], xmm7)
+    const uint32_t v8 = res + 8, vc = res + 0xc;
+    const uint8_t value_store[] = {0xF3, 0x0F, 0x11, 0x86, uint8_t(v8), uint8_t(v8 >> 8), uint8_t(v8 >> 16), uint8_t(v8 >> 24)};
+    const uint8_t vel_store[] = {0xF3, 0x0F, 0x11, 0xBE, uint8_t(vc), uint8_t(vc >> 8), uint8_t(vc >> 16), uint8_t(vc >> 24)};
+    if (!find_once(r, x, value_store, sizeof value_store) || !find_once(r, x, vel_store, sizeof vel_store)) return false;
+    g_res = res;
+    *run_site = reinterpret_cast<uintptr_t>(r);
+    *exit_site = reinterpret_cast<uintptr_t>(ex);
+    return true;
+}
+
 bool install()
 {
     if (!GetPrivateProfileIntW(L"contain", L"grid", 1, settings_ini())) {
         swlog("body contain: off in settings.ini (zone 0x30 walks every pair of vehicle bodies, as the game does)");
         return true;
     }
-    uintptr_t run_site = live(kPatchRun), exit_site = live(kPatchExit);
+    const bool server = dedicated_server();
+    uintptr_t run_site = 0, exit_site = 0, done = 0, resume = 0, resume_exit = 0;
+    if (server) {
+        const uintptr_t fn = live(kVehicleFn);
+        if (!fn || !live(kTest)) return false; // logged and counted: not ported to this server build
+        if (!find_server_sites(fn, &run_site, &exit_site)) {
+            game_code_missing("zone 0x30's loop in the server's vehicle function (not the expected code)");
+            return false;
+        }
+        resume = run_site + sizeof kRunBytes, resume_exit = exit_site + sizeof kExitBytes, done = resume_exit;
+    } else {
+        run_site = live(kPatchRun), exit_site = live(kPatchExit);
+        if (!run_site || !exit_site || !live(kTest)) return false;
+        done = live(kZoneEnd), resume = live(kResumeOrig), resume_exit = live(kResumeExit);
+        if (!done || !resume || !resume_exit) return false;
+    }
     if (memcmp(reinterpret_cast<const void*>(run_site), kRunBytes, sizeof kRunBytes) != 0 ||
         memcmp(reinterpret_cast<const void*>(exit_site), kExitBytes, sizeof kExitBytes) != 0) {
         swlog("body contain: game code differs from the expected build; off");
@@ -396,9 +471,9 @@ bool install()
         swlog("body contain: no memory near the game for the stubs; off");
         return true;
     }
-    size_t run_len = make_run_stub(mem);
+    size_t run_len = make_run_stub(mem, done, resume, server);
     uint8_t* exit_stub = mem + ((run_len + 15) & ~size_t(15));
-    make_exit_stub(exit_stub);
+    make_exit_stub(exit_stub, resume_exit);
     FlushInstructionCache(GetCurrentProcess(), mem, 4096);
     // exit first: it only acts on armed ticks, which only the run stub creates
     if (!patch_jump(exit_site, exit_stub, sizeof kExitBytes) || !patch_jump(run_site, mem, sizeof kRunBytes)) {
@@ -407,7 +482,8 @@ bool install()
     }
     g_on = true;
     swlog("body contain: zone 0x30 finds containing bodies through a %.0f m grid (self-check against the game's loop every %d "
-          "ticks; \"body contain 5s\" lines)", body_contain::kCell, kCheckEvery);
+          "ticks; \"body contain 5s\" lines)%s", body_contain::kCell, kCheckEvery,
+          server ? "; dedicated server: the loop found in the server's own code" : "");
     return true;
 }
 

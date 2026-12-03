@@ -1,5 +1,6 @@
 
 #include "box_contact.h"
+#include "bullet_rtti.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -265,7 +266,15 @@ bool install()
         swlog("box contacts: off ([narrowphase] box_contacts=1 to try closed-form box vs capsule / sphere contacts)");
         return true;
     }
-    g_refresh = game_ptr<Refresh_t>(kRefreshContactPoints);
+    if (dedicated_server()) {
+        g_refresh = reinterpret_cast<Refresh_t>(bullet_refresh_contact_points());
+        if (!g_refresh) {
+            game_code_missing("btPersistentManifold::refreshContactPoints (box-box processCollision's call, bullet_rtti.h)");
+            return false;
+        }
+    } else {
+        g_refresh = game_ptr<Refresh_t>(kRefreshContactPoints);
+    }
     if (!g_refresh) {
         swlog("box contacts: btPersistentManifold::refreshContactPoints not found on this build; off");
         return true;

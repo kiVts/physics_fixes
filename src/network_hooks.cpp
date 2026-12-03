@@ -38,7 +38,8 @@ void touch_step_begin(const void* world)
 double network_fixed_step(double elapsed, int max_substeps, double native_fixed)
 {
     auto c = callbacks();
-    return c ? c->fixed_step(elapsed, max_substeps, native_fixed, puppet_local_state() == 2) : native_fixed;
+    if (!c || !catchup_refine_ok()) return native_fixed; // behind: the game's own steps (catchup_skip.cpp)
+    return c->fixed_step(elapsed, max_substeps, native_fixed, puppet_local_state() == 2);
 }
 
 void character_launch_begin(const void* world, double elapsed, double fixed)

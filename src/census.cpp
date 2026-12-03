@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
@@ -326,6 +327,7 @@ int __fastcall step_detour(void* world, double time_step, int max_sub_steps, dou
     if (catchup_skip_step(world)) return 0;
     g_in_step.fetch_add(1, std::memory_order_acq_rel);
     lod_step_begin(world); // players and the far rule for this step (lod.cpp)
+    narrowphase_step_begin(world); // dedicated server: the near callback (narrowphase.cpp)
     ULONGLONG now = GetTickCount64();
     DWORD tid = GetCurrentThreadId();
     bool log_now = false;
@@ -354,7 +356,7 @@ int __fastcall step_detour(void* world, double time_step, int max_sub_steps, dou
         g_calls = g_substeps = g_cycles = g_max_cycles = 0;
     }
     world_step_begin(world); // vehicle groups for this step (narrowphase "J" pairs)
-    puppet_step_begin(world); // client: which characters are puppets this step (puppet_cull.cpp)
+    if (!catchup_scanned_this_step()) puppet_step_begin(world); // client: which characters are puppets this step (puppet_cull.cpp)
     touch_step_begin(world); // client: what your character touches (network_fixes)
     broadphase_step_begin(world);
     box_contacts_step_begin(world); // closed-form box vs capsule / sphere into the dispatcher (box_contact.cpp)
@@ -382,7 +384,8 @@ bool install()
     // The step hook always runs: it tells the other parts which thread is the physics thread and rebuilds the
     // vehicle groups (parallel solver, broadphase and narrowphase depend on it). enabled=0 only stops the logging.
     g_log = GetPrivateProfileIntW(L"census", L"enabled", 0, settings_ini()) != 0;
-    if (!hook_game(kStepSimulation, reinterpret_cast<void*>(&step_detour), reinterpret_cast<void**>(&g_orig))) return false;
+    if (!hook_bullet(kStepSimulation, "btDiscreteDynamicsWorld", 12, reinterpret_cast<void*>(&step_detour), reinterpret_cast<void**>(&g_orig)))
+        return false;
     swlog(g_log ? "census: on (\"step 5s\" and \"census 5s\" lines every 5 s)" : "census: step hook on, logging off");
     return true;
 }

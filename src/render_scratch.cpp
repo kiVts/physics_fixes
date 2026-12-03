@@ -261,7 +261,7 @@ bool install()
     return true;
 }
 
-HookRegistrar reg{{"render_scratch", /*needs_known_build=*/true, &install}};
+HookRegistrar reg{{"render_scratch", /*needs_known_build=*/true, &install, HookSide::client}}; // render prep
 
 } // namespace
 

@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
@@ -12,15 +13,16 @@ namespace {
 using Exec_t = void(__fastcall*)(void* ev, void* scene);
 struct Kind {
     uintptr_t address;
+    const char* rtti_class;
     const char* name;
     size_t body;
     Exec_t orig;
     std::atomic<uint64_t> skipped;
 };
 Kind g_kinds[] = {
-    {0x1401a0e80, "set_transform", 0xb8, nullptr, {0}},
-    {0x1401a1100, "set_transform_kinematic", 0xb8, nullptr, {0}},
-    {0x1401a1380, "set_transform_ghost", 0x148, nullptr, {0}},
+    {0x1401a0e80, "event_set_transform@mm_physics_scene", "set_transform", 0xb8, nullptr, {0}},
+    {0x1401a1100, "event_set_transform_kinematic@mm_physics_scene", "set_transform_kinematic", 0xb8, nullptr, {0}},
+    {0x1401a1380, "event_set_transform_ghost@mm_physics_scene", "set_transform_ghost", 0x148, nullptr, {0}},
 };
 constexpr size_t kEventObject = 0x08, kObjOwner = 0xc0, kEventPos = 0x70;
 std::atomic<int> g_logged{0};
@@ -76,8 +78,17 @@ bool install()
         return true;
     }
     void* detours[] = {reinterpret_cast<void*>(&exec<0>), reinterpret_cast<void*>(&exec<1>), reinterpret_cast<void*>(&exec<2>)};
+    const bool server = dedicated_server();
+    uintptr_t at[3] = {};
+    for (int i = 0; i < 3 && server; i++)
+        if (!(at[i] = bullet_rtti::slot_of(g_kinds[i].rtti_class, 1))) {
+            game_code_missing("a transform event class's vtable (event guard)");
+            return false;
+        }
     for (int i = 0; i < 3; i++)
-        if (!hook_game(g_kinds[i].address, detours[i], reinterpret_cast<void**>(&g_kinds[i].orig))) return false;
+        if (server ? !hook_address(at[i], detours[i], reinterpret_cast<void**>(&g_kinds[i].orig))
+                   : !hook_game(g_kinds[i].address, detours[i], reinterpret_cast<void**>(&g_kinds[i].orig)))
+            return false;
     swlog("event guard: transform events skip scene objects without a Bullet object (as event_set_impulse does)");
     return true;
 }

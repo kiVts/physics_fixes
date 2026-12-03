@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
@@ -378,10 +379,23 @@ bool install()
         swlog("compound cache: off in settings.ini");
         return true;
     }
-    if (!hook_game(kCompoundCtor, reinterpret_cast<void*>(&ctor_detour), reinterpret_cast<void**>(&g_ctor))) return false;
-    if (!hook_game(kCompoundAddChild, reinterpret_cast<void*>(&add_child_detour), reinterpret_cast<void**>(&g_add_child))) return false;
-    if (!hook_game(kLeafProcess, reinterpret_cast<void*>(&process_detour), reinterpret_cast<void**>(&g_process))) return false;
-    if (!hook_game(kTreeWalk, reinterpret_cast<void*>(&walk_detour), reinterpret_cast<void**>(&g_walk))) return false;
+    if (dedicated_server()) {
+        uintptr_t walk = 0, process = 0;
+        const uintptr_t ctor = bullet_rtti::class_constructor("btCompoundShape"), add = bullet_compound_add_child();
+        if (!bullet_compound_walk(&walk, &process) || !ctor || !add) {
+            game_code_missing("the compound tree walk / leaf callback / btCompoundShape constructor / addChildShape (bullet_rtti.h)");
+            return false;
+        }
+        if (!hook_address(ctor, reinterpret_cast<void*>(&ctor_detour), reinterpret_cast<void**>(&g_ctor))) return false;
+        if (!hook_address(add, reinterpret_cast<void*>(&add_child_detour), reinterpret_cast<void**>(&g_add_child))) return false;
+        if (!hook_address(process, reinterpret_cast<void*>(&process_detour), reinterpret_cast<void**>(&g_process))) return false;
+        if (!hook_address(walk, reinterpret_cast<void*>(&walk_detour), reinterpret_cast<void**>(&g_walk))) return false;
+    } else {
+        if (!hook_game(kCompoundCtor, reinterpret_cast<void*>(&ctor_detour), reinterpret_cast<void**>(&g_ctor))) return false;
+        if (!hook_game(kCompoundAddChild, reinterpret_cast<void*>(&add_child_detour), reinterpret_cast<void**>(&g_add_child))) return false;
+        if (!hook_game(kLeafProcess, reinterpret_cast<void*>(&process_detour), reinterpret_cast<void**>(&g_process))) return false;
+        if (!hook_game(kTreeWalk, reinterpret_cast<void*>(&walk_detour), reinterpret_cast<void**>(&g_walk))) return false;
+    }
     mt_set_after_parallel(&after_parallel);
     swlog("compound cache: on, margin %.3f m (\"compound cache 5s\" lines; self-check every 64th walk)", g_margin);
     return true;

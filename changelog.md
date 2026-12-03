@@ -1,3 +1,13 @@
+0.28.3: Experimental setting splits long trains across threads; rail-connected vehicles always tick together.
+
+0.28.2: Multithreaded Lua, parallel radio and stability fixes work again after November 28's update.
+
+0.28.1: Fixes players dying in fast enclosed vehicles (trains) when their game falls behind the host and catches up: catch-up no longer skips physics steps while your character is moving, which made the vehicle jump around you. Catching up while standing still is as fast as before.
+
+0.28.0: Fallen trees stay where players see them on dedicated servers: vehicles no longer shove fallen trunks on the server, exactly as on players' games, and trunks get the same spin on both sides.
+
+0.27.0: Runs on SWML dedicated servers with all performance features; multiplayer stability fixes.
+
 0.26.14: Multithread Lua, on by default; fewer, clearer settings; your changes still apply.
 
 0.26.13: Supports Stormworks v1.15.27; adds optional parallel radio processing.

@@ -2,6 +2,7 @@
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
+#include "ring_segments.h"
 #include "sdk.h"
 
 #include <windows.h>
@@ -22,6 +23,7 @@ size_t g_game_vehicles = 0;
 size_t game_vehicles() { return g_game_vehicles; }
 constexpr size_t kMsgVehicleId = 0x10, kVehicleBodies = 8, kBodyComponents = 0x3f0;
 constexpr size_t kCompCastSlot = 0x118, kRadarDef = 0x58, kDefType = 0xe70, kRadarFlag = 0x6d8;
+size_t g_def_type = kDefType; // the server's own, from its code (find_server_case)
 constexpr int kRadarType = 0x38;
 
 using Find_t = uint8_t*(__fastcall*)(uint8_t* table, int id);
@@ -91,7 +93,12 @@ void read_components(uint8_t* bodies_ring, std::vector<uint8_t*>& out)
     Ring bodies = ring_at(bodies_ring);
     for (uint32_t b = 0; b < bodies.count; b++) {
         Ring comps = ring_at(ring_get(bodies, b) + kBodyComponents);
-        for (uint32_t c = 0; c < comps.count; c++) out.push_back(ring_get(comps, c));
+        if (comps.count && (comps.first >= comps.cap || comps.count > comps.cap)) {
+            for (uint32_t c = 0; c < comps.count; c++) out.push_back(ring_get(comps, c));
+        } else {
+            for (const auto part : physics::ring_segments(comps.data, comps.cap, comps.first, comps.count))
+                if (!part.empty()) out.insert(out.end(), part.begin(), part.end());
+        }
         out.push_back(nullptr);
     }
 }
@@ -104,7 +111,7 @@ void walk(const std::vector<uint8_t*>& components, std::vector<uint8_t*>& radars
         if (!c) continue;
         auto cast = (*reinterpret_cast<Cast_t**>(c))[kCompCastSlot / 8];
         uint8_t* r = cast(c);
-        if (r && *reinterpret_cast<int*>(*reinterpret_cast<uint8_t**>(r + kRadarDef) + kDefType) == kRadarType) radars.push_back(r);
+        if (r && *reinterpret_cast<int*>(*reinterpret_cast<uint8_t**>(r + kRadarDef) + g_def_type) == kRadarType) radars.push_back(r);
     }
     g_walks++;
     g_components_walked += components.size();
@@ -217,6 +224,134 @@ uint8_t* alloc_above(uintptr_t base, size_t size)
     return nullptr;
 }
 
+int32_t rel32_at(const uint8_t* p)
+{
+    int32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+uint32_t u32_at(const uint8_t* p)
+{
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+// One occurrence of what in [from, to): its address, else nullptr (none or several).
+const uint8_t* find_once(const uint8_t* from, const uint8_t* to, std::initializer_list<uint8_t> what)
+{
+    const uint8_t* hit = nullptr;
+    const size_t n = what.size();
+    for (const uint8_t* q = from; q + n <= to; q++)
+        if (!memcmp(q, what.begin(), n)) {
+            if (hit) return nullptr;
+            hit = q;
+        }
+    return hit;
+}
+
+struct ServerCase {
+    uint32_t* entry = nullptr; // the jump table entry
+    int type = 0;              // its message number
+    uintptr_t done = 0, find = 0, valid = 0;
+    uint32_t vehicles = 0, def_type = 0;
+    uint8_t game_reg = 0; // 0xE9 = mov rcx, r13; 0xE1 = mov rcx, r12 (third byte of 4C 89 ModRM)
+};
+
+// The radar case at t, if t is one: its offsets, calls and done label (else false).
+bool read_case(uintptr_t t, uintptr_t fn, uintptr_t end, ServerCase* c)
+{
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(t);
+    if (t < fn || t + 0x100 > end || p[0] != 0x49 || p[1] != 0x8D) return false;
+    int n = 0;
+    if (p[2] == 0x8C && p[3] == 0x24) c->game_reg = 0xE1, n = 4; // lea rcx,[r12+G]
+    else if (p[2] == 0x8D) c->game_reg = 0xE9, n = 3;            // lea rcx,[r13+G]
+    else return false;
+    c->vehicles = u32_at(p + n);
+    p += n + 4;
+    static const uint8_t a[] = {0x8B, 0x50, 0x10, 0xE8};
+    static const uint8_t b[] = {0x48, 0x8B, 0xD8, 0x48, 0x85, 0xC0, 0x0F, 0x84};
+    static const uint8_t d[] = {0x48, 0x8B, 0xC8, 0xE8};
+    static const uint8_t e[] = {0x84, 0xC0, 0x0F, 0x84};
+    static const uint8_t f[] = {0x48, 0x8D, 0x4B, 0x08, 0xE8}; // lea rcx,[rbx+8]; call (mov rax,[rcx]; ret)
+    if (memcmp(p, a, sizeof a)) return false;
+    c->find = reinterpret_cast<uintptr_t>(p + 8) + rel32_at(p + 4);
+    p += 8;
+    if (memcmp(p, b, sizeof b)) return false;
+    c->done = reinterpret_cast<uintptr_t>(p + 12) + rel32_at(p + 8);
+    p += 12;
+    if (memcmp(p, d, sizeof d)) return false;
+    c->valid = reinterpret_cast<uintptr_t>(p + 8) + rel32_at(p + 4);
+    p += 8;
+    if (memcmp(p, e, sizeof e) || reinterpret_cast<uintptr_t>(p + 8) + rel32_at(p + 4) != c->done) return false;
+    p += 8;
+    if (memcmp(p, f, sizeof f)) return false;
+    static const uint8_t deref[] = {0x48, 0x8B, 0x01, 0xC3};
+    if (memcmp(reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(p + 9) + rel32_at(p + 5)), deref, sizeof deref)) return false;
+    const uint8_t* w = p + 9;
+    const uint8_t* we = w + 0xa0;
+    const uint8_t* comps = nullptr;
+    for (const uint8_t* q = w; q + 7 <= we; q++)
+        if (q[0] == 0x48 && q[1] == 0x8D && (q[2] & 0xC7) == 0x80 && u32_at(q + 3) == kBodyComponents) {
+            if (comps) return false;
+            comps = q;
+        }
+    if (!comps || !find_once(w, we, {0xFF, 0x92, 0x18, 0x01, 0x00, 0x00}) || !find_once(w, we, {0x48, 0x8B, 0x48, 0x58}) ||
+        !find_once(w, we, {0xC6, 0x80, 0xD8, 0x06, 0x00, 0x00, 0x01}))
+        return false;
+    const uint8_t* cmp = nullptr;
+    for (const uint8_t* q = w; q + 7 <= we; q++) // cmp dword [rcx+X], imm8
+        if (q[0] == 0x83 && q[1] == 0xB9 && q[6] == kRadarType) {
+            if (cmp) return false;
+            cmp = q;
+        }
+    if (!cmp) return false;
+    c->def_type = u32_at(cmp + 2);
+    return c->vehicles >= 0x8000 && c->vehicles <= 0x40000 && c->def_type >= 0x800 && c->def_type <= 0x2000 && c->done > fn &&
+           c->done < end && c->find != c->valid;
+}
+
+// Dedicated server: the radar case of the server's tick-message handler fn, through its own jump table.
+bool find_server_case(uintptr_t fn, ServerCase* out)
+{
+    DWORD64 image = 0;
+    const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(fn, &image, nullptr);
+    if (!rf || image + rf->BeginAddress != fn) return false;
+    const uintptr_t end = image + rf->EndAddress;
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(fn);
+    const uint8_t* e = reinterpret_cast<const uint8_t*>(end);
+    const uint8_t* jt = nullptr;
+    for (const uint8_t* q = b; q + 20 <= e; q++) {
+        if (q[0] != 0x4C || q[1] != 0x8D || (q[2] & 0xC7) != 0x05) continue;
+        const uint8_t reg = (q[2] >> 3) & 7;
+        if (reinterpret_cast<uintptr_t>(q + 7) + rel32_at(q + 3) != image) continue;
+        if (q[7] != 0x41 || q[8] != 0x8B || q[9] != 0x94 || q[10] != (0x88 | reg) || q[15] != 0x49 || q[16] != 0x03 ||
+            q[17] != (0xD0 | reg) || q[18] != 0xFF || q[19] != 0xE2)
+            continue;
+        if (jt) return false;
+        jt = q;
+    }
+    if (!jt) return false;
+    // the entry count: cmp ecx, N (then ja default) right before
+    const uint8_t* cmp = nullptr;
+    for (const uint8_t* q = jt - 0x20; q < jt; q++)
+        if (q[0] == 0x81 && q[1] == 0xF9) cmp = q;
+    if (!cmp) return false;
+    const uint32_t count = u32_at(cmp + 2) + 1;
+    if (count < 0x40 || count > 0x400) return false;
+    uint32_t* table = reinterpret_cast<uint32_t*>(image + u32_at(jt + 11));
+    int found = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        ServerCase c;
+        if (!read_case(image + table[i], fn, end, &c)) continue;
+        c.entry = &table[i];
+        c.type = static_cast<int>(i) + 1;
+        *out = c;
+        found++;
+    }
+    return found == 1;
+}
+
 bool install()
 {
     g_on = GetPrivateProfileIntW(L"radar", L"cache_messages", 1, settings_ini()) != 0;
@@ -225,28 +360,49 @@ bool install()
         swlog("radar msgs: off in settings.ini");
         return true;
     }
-    g_game_vehicles = game_field("game", 0x16a48);
-    if (!g_game_vehicles) {
-        swlog("radar msgs: the game object's vehicle table can't be located on this build; off");
-        return true;
-    }
     uintptr_t base = game_base();
-    // translate the table, then index it (only the table's start is in the port table)
-    // The message number differs between builds. On a later build this guess is checked against the ported case
-    // address below, so a renumbered message switches the part off.
-    const int type = per_build(kType, kType + 1);
-    auto entry = reinterpret_cast<uint32_t*>(game_ptr<uint8_t*>(kJumpTable) + (type - 1) * 4);
-    if (*entry != static_cast<uint32_t>(game_live(kCase94) - base)) {
-        swlog("radar msgs: jump table entry for 0x94 is 0x%x, not the expected case; off", *entry);
-        return true;
+    uint32_t* entry = nullptr;
+    uintptr_t done = 0;
+    uint8_t game_reg = 0xE9; // mov rcx, r13
+    const bool server = dedicated_server();
+    if (server) {
+        const uintptr_t apply = game_live(kApplyMessages);
+        if (!apply) return false; // logged and counted: not ported to this server build
+        ServerCase c;
+        if (!find_server_case(apply, &c)) {
+            game_code_missing("the radar case of the server's tick-message handler (not the expected code)");
+            return false;
+        }
+        g_game_vehicles = c.vehicles, g_def_type = c.def_type;
+        g_find = reinterpret_cast<Find_t>(c.find);
+        g_valid = reinterpret_cast<Valid_t>(c.valid);
+        entry = c.entry, done = c.done, game_reg = c.game_reg;
+        swlog("radar msgs: dedicated server: message 0x%x's case found in the server's own handler (vehicle table +0x%x, "
+              "definition type +0x%x)", c.type, c.vehicles, c.def_type);
+    } else {
+        g_game_vehicles = game_field("game", 0x16a48);
+        if (!g_game_vehicles) {
+            swlog("radar msgs: the game object's vehicle table can't be located on this build; off");
+            return true;
+        }
+        // translate the table, then index it (only the table's start is in the port table)
+        // The message number differs between builds. On a later build this guess is checked against the ported case
+        // address below, so a renumbered message switches the part off.
+        const int type = per_build(kType, kType + 1);
+        entry = reinterpret_cast<uint32_t*>(game_ptr<uint8_t*>(kJumpTable) + (type - 1) * 4);
+        if (*entry != static_cast<uint32_t>(game_live(kCase94) - base)) {
+            swlog("radar msgs: jump table entry for 0x94 is 0x%x, not the expected case; off", *entry);
+            return true;
+        }
+        g_find = game_ptr<Find_t>(kFindVehicle);
+        g_valid = game_ptr<Valid_t>(kVehicleValid);
+        done = reinterpret_cast<uintptr_t>(game_ptr(kCaseDone));
     }
     uint8_t* stub = alloc_above(base, 4096);
     if (!stub || reinterpret_cast<uintptr_t>(stub) - base > 0xFFFFFF00ull) {
         swlog("radar msgs: no memory within 4 GB above the game; off");
         return true;
     }
-    g_find = game_ptr<Find_t>(kFindVehicle);
-    g_valid = game_ptr<Valid_t>(kVehicleValid);
     if (!hook_game(kApplyMessages, reinterpret_cast<void*>(&apply_detour), reinterpret_cast<void**>(&o_apply))) return false;
 
     uint8_t* p = stub;
@@ -257,7 +413,7 @@ bool install()
         memcpy(p, &v, 8);
         p += 8;
     };
-    emit({0x4C, 0x89, 0xE9});
+    emit({0x4C, 0x89, game_reg});
     emit({0x48, 0x89, 0xC2});
     emit({0x48, 0x83, 0xEC, 0x20});
     emit({0x48, 0xB8});
@@ -265,7 +421,7 @@ bool install()
     emit({0xFF, 0xD0});
     emit({0x48, 0x83, 0xC4, 0x20});
     emit({0x48, 0xB8});
-    emit64(reinterpret_cast<uint64_t>(game_ptr(kCaseDone)));
+    emit64(static_cast<uint64_t>(done));
     emit({0xFF, 0xE0});
     FlushInstructionCache(GetCurrentProcess(), stub, p - stub);
 

@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "far_logic.h"
 #include "game.h"
 #include "hooks.h"
@@ -80,6 +81,7 @@ struct Stats {
     std::atomic<uint64_t> pairs_skipped{0}, release_events{0};
     uint64_t units_skipped = 0, units_long = 0;
     uint64_t chk_near = 0, chk_player = 0;
+    uint64_t client_fallbacks = 0; // client mode: sub-steps the solver merged or took the game's path (counted only)
 } g_st;
 ULONGLONG g_log_at = 0;
 struct Ab {
@@ -222,6 +224,8 @@ bool read_pairs(void* cache, int& n, const uint8_t*& data)
 std::vector<Obj> g_objs;
 std::vector<const void*> g_crew_parts, g_player_parts;
 
+void commit_choice(const std::vector<std::vector<size_t>>& groups, const std::vector<int>& ok_groups);
+
 void choose(const uint8_t* world, const double (*players)[3], int np)
 {
     g_held.clear();
@@ -330,6 +334,12 @@ void choose(const uint8_t* world, const double (*players)[3], int np)
         }
         ok_groups.push_back(int(g));
     }
+    commit_choice(groups, ok_groups);
+}
+
+// The groups that passed a rule, minus any that overlap a body that isn't held, become this step's held set.
+void commit_choice(const std::vector<std::vector<size_t>>& groups, const std::vector<int>& ok_groups)
+{
     g_st.f_ok_groups += ok_groups.size();
     if (ok_groups.empty()) return;
     // no overlap (last sub-step's broadphase pairs) with any body that isn't held. Repeated until nothing changes: a group
@@ -386,6 +396,90 @@ void choose(const uint8_t* world, const double (*players)[3], int np)
             if (held_index(b, i)) g_held_group[i] = int(g);
         }
     g_release.assign(g_group_bodies.size(), 0);
+}
+
+constexpr int kCfDriven = 0x800;
+constexpr double kClientNearM = 8.0;
+constexpr size_t kObjProxy = 0x180, kProxyMin = 0x20, kProxyMax = 0x40;
+bool g_client_hold = false;  // [physics] push_hold_far
+bool g_client_active = false; // this step is a client-mode step
+const volatile uint8_t* g_is_host = nullptr;
+constexpr uintptr_t kIsHost = 0x140ceb6ff;
+
+bool box_far(const uint8_t* o, const double (*players)[3], int np, double r)
+{
+    const uint8_t* proxy = rd<const uint8_t*>(o, kObjProxy);
+    if (!proxy) return false;
+    const double* mn = reinterpret_cast<const double*>(proxy + kProxyMin);
+    const double* mx = reinterpret_cast<const double*>(proxy + kProxyMax);
+    for (int p = 0; p < np; p++) {
+        double d2 = 0;
+        for (int k = 0; k < 3; k++) {
+            double v = players[p][k], e = v < mn[k] ? mn[k] - v : v > mx[k] ? v - mx[k] : 0.0;
+            d2 += e * e;
+        }
+        if (d2 < r * r) return false;
+    }
+    return true;
+}
+
+bool choose_client_inner(const uint8_t* world)
+{
+    __try {
+        g_held.clear();
+        g_held_group.clear();
+        g_group_bodies.clear();
+        if (!scan_world(world, g_objs)) {
+            g_st.f_scan++;
+            return true;
+        }
+        g_st.f_objs += g_objs.size();
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+}
+
+void choose_client(const uint8_t* world, const double (*players)[3], int np)
+{
+    if (choose_client_inner(world)) return;
+    lod_parts(g_crew_parts, g_player_parts);
+    auto in = [](const std::vector<const void*>& v, const void* p) { return std::binary_search(v.begin(), v.end(), p); };
+    std::unordered_map<int, size_t> gidx;
+    std::vector<std::vector<size_t>> groups;
+    for (size_t i = 0; i < g_objs.size(); i++) {
+        Obj& x = g_objs[i];
+        if (!x.rigid || x.is_static) continue;
+        x.group = body_group(x.o);
+        if (x.group >= 0) {
+            auto [it, fresh] = gidx.try_emplace(x.group, groups.size());
+            if (fresh) groups.emplace_back();
+            groups[it->second].push_back(i);
+        } else if (rd<int>(x.o, kObjFlags) & kCfDriven) {
+            groups.push_back({i});
+        }
+    }
+    std::vector<int> ok_groups;
+    for (size_t g = 0; g < groups.size(); g++) {
+        bool ok = true, any_driven = false;
+        for (size_t i : groups[g]) {
+            const Obj& x = g_objs[i];
+            int flags = rd<int>(x.o, kObjFlags);
+            bool driven = (flags & kCfDriven) != 0;
+            any_driven |= driven;
+            if (in(g_player_parts, x.o) || x.kinematic || !driven || !box_far(x.o, players, np, kClientNearM)) {
+                ok = false;
+                break;
+            }
+            auto cd = g_cooldown.find(x.o);
+            if (cd != g_cooldown.end() && g_tick < cd->second) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && any_driven) ok_groups.push_back(int(g));
+    }
+    commit_choice(groups, ok_groups);
 }
 
 bool split_moving(uint8_t* world)
@@ -602,6 +696,16 @@ void maybe_log()
           g_st.pairs_skipped.exchange(0) / ((now - g_log_at) / 1000.0), g_st.units_skipped / t, g_st.units_long / t,
           static_cast<unsigned long long>(g_st.chk_near), static_cast<unsigned long long>(g_st.chk_player),
           static_cast<unsigned long long>(g_st.id_mismatch), g_broken ? (" [" + g_broken_why + "]").c_str() : "");
+    if (!g_setting && g_st.ticks) // client mode: why a refined tick held what it held
+        swlog("far physics 5s (client): %llu refined ticks: gate %llu, no own character %llu, scan failed %llu, all-driven "
+              "groups far from it %.1f per tick, all dropped by an overlap %llu, nothing held %llu, list split failed %llu; "
+              "%llu solver merges / game-path sub-steps counted",
+              static_cast<unsigned long long>(g_st.ticks), static_cast<unsigned long long>(g_st.f_gate),
+              static_cast<unsigned long long>(g_st.f_no_host), static_cast<unsigned long long>(g_st.f_scan),
+              g_st.f_ok_groups / t, static_cast<unsigned long long>(g_st.f_all_dropped),
+              static_cast<unsigned long long>(g_st.f_held_empty), static_cast<unsigned long long>(g_st.f_split),
+              static_cast<unsigned long long>(g_st.client_fallbacks));
+    g_st.client_fallbacks = 0;
     g_st.f_cands = g_st.f_no_host = g_st.f_gate = g_st.f_scan = g_st.f_objs = g_st.f_compounds = g_st.f_matched = 0;
     g_st.f_cand_groups = g_st.f_ok_groups = g_st.f_split = g_st.f_no_pairs = g_st.f_all_dropped = g_st.f_held_empty = 0;
     if (!g_other_hist.empty()) {
@@ -632,8 +736,11 @@ bool install()
     g_par_predict = GetPrivateProfileIntW(L"lod", L"parallel_predict", 1, settings_ini()) != 0;
     g_par_integrate = GetPrivateProfileIntW(L"lod", L"parallel_integrate", 1, settings_ini()) != 0;
     if (g_setting == 2) g_setting = 1;
-    if (!g_setting) {
-        swlog("far physics: off ([lod] physics=0)");
+    g_client_hold = !dedicated_server() && GetPrivateProfileIntW(L"physics", L"push_hold_far", 1, settings_ini()) != 0;
+    g_is_host = game_ptr<const volatile uint8_t*>(kIsHost);
+    if (!g_is_host) g_client_hold = false;
+    if (!g_setting && !g_client_hold) {
+        swlog("far physics: off ([lod] physics=0, [physics] push_hold_far=0)");
         return true;
     }
     LARGE_INTEGER f, a, b;
@@ -643,24 +750,47 @@ bool install()
     Sleep(20);
     QueryPerformanceCounter(&b);
     g_cyc_per_ms = double(__rdtsc() - r0) / (double(b.QuadPart - a.QuadPart) * 1000.0 / double(f.QuadPart));
-    g_apply_damping = game_ptr<ApplyDamping_t>(kApplyDamping);
-    g_predict_xform = game_ptr<PredictXform_t>(kPredictXform);
-    g_integrate_inner = game_ptr<Inner_t>(kIntegrateInner);
-    g_predictive_inner = game_ptr<Inner_t>(kPredictiveInner);
-    if (!hook_game(kSubStep, reinterpret_cast<void*>(&substep_detour), reinterpret_cast<void**>(&o_substep)) ||
-        !hook_game(kPredict, reinterpret_cast<void*>(&predict_detour), reinterpret_cast<void**>(&o_predict)) ||
-        !hook_game(kPredictive, reinterpret_cast<void*>(&predictive_detour), reinterpret_cast<void**>(&o_predictive)) ||
-        !hook_game(kIntegrate, reinterpret_cast<void*>(&integrate_detour), reinterpret_cast<void**>(&o_integrate))) {
+    const bool server = dedicated_server();
+    if (server) { // everything found before the first hook
+        BulletStepFns fns{};
+        if (!bullet_all_found({{kSubStep, "btDiscreteDynamicsWorld", 39}, {kPredict, "btDiscreteDynamicsWorld", 34},
+                               {kPredictive, "btDiscreteDynamicsWorld", 40}, {kIntegrate, "btDiscreteDynamicsWorld", 35}}))
+            return false;
+        if (!bullet_step_functions(&fns)) {
+            game_code_missing("the dynamics world's per-body step functions (bullet_rtti.h bullet_step_functions)");
+            return false;
+        }
+        g_apply_damping = reinterpret_cast<ApplyDamping_t>(fns.apply_damping);
+        g_predict_xform = reinterpret_cast<PredictXform_t>(fns.integrate_transform);
+        g_integrate_inner = reinterpret_cast<Inner_t>(fns.integrate_internal);
+        g_predictive_inner = reinterpret_cast<Inner_t>(fns.predictive_internal);
+    } else {
+        g_apply_damping = game_ptr<ApplyDamping_t>(kApplyDamping);
+        g_predict_xform = game_ptr<PredictXform_t>(kPredictXform);
+        g_integrate_inner = game_ptr<Inner_t>(kIntegrateInner);
+        g_predictive_inner = game_ptr<Inner_t>(kPredictiveInner);
+    }
+    if (!hook_bullet(kSubStep, "btDiscreteDynamicsWorld", 39, reinterpret_cast<void*>(&substep_detour), reinterpret_cast<void**>(&o_substep)) ||
+        !hook_bullet(kPredict, "btDiscreteDynamicsWorld", 34, reinterpret_cast<void*>(&predict_detour), reinterpret_cast<void**>(&o_predict)) ||
+        !hook_bullet(kPredictive, "btDiscreteDynamicsWorld", 40, reinterpret_cast<void*>(&predictive_detour), reinterpret_cast<void**>(&o_predictive)) ||
+        !hook_bullet(kIntegrate, "btDiscreteDynamicsWorld", 35, reinterpret_cast<void*>(&integrate_detour), reinterpret_cast<void**>(&o_integrate))) {
         swlog("far physics: hooks FAILED, off");
         g_setting = 0;
         return false;
     }
-    if (g_par_integrate && !hook_game(kIntegrateInner, reinterpret_cast<void*>(&inner_detour), reinterpret_cast<void**>(&o_inner))) {
+    if (g_par_integrate && !(server ? hook_address(reinterpret_cast<uintptr_t>(g_integrate_inner), reinterpret_cast<void*>(&inner_detour),
+                                                    reinterpret_cast<void**>(&o_inner))
+                                     : hook_game(kIntegrateInner, reinterpret_cast<void*>(&inner_detour), reinterpret_cast<void**>(&o_inner)))) {
         swlog("far physics: parallel integrate hook failed; integrate stays serial");
         g_par_integrate = false;
     }
-    swlog("far physics: %s (far AI ships one %s step per tick; never within %.0f m of a player; \"far physics 5s\" lines)",
-          g_setting == 3 ? "A/B, on 30 s / off 30 s" : "on", "n x dt", kNearM);
+    if (g_setting)
+        swlog("far physics: %s (far AI ships one %s step per tick; never within %.0f m of a player; \"far physics 5s\" lines)",
+              g_setting == 3 ? "A/B, on 30 s / off 30 s" : "on", "n x dt", kNearM);
+    if (g_client_hold)
+        swlog("far physics: client push steps on (while this client refines its physics for a push, host-driven vehicle "
+              "groups more than %.0f m from every player take one n x dt step instead of n; \"far physics 5s\" lines)",
+              kClientNearM);
     return true;
 }
 
@@ -681,8 +811,48 @@ void far_physics_candidates(std::vector<far_logic::Cand>& cands)
 void far_physics_step_begin(void* world_ptr, double time_step, int max_sub, double fixed)
 {
     g_active = false;
+    g_client_active = false;
     g_k = 0;
-    if (!g_setting || g_broken) return;
+    if (g_broken) return;
+    if (!g_setting) {
+        // client mode: only steps network_fixes refined (n sub-steps of a 60 Hz tick), never on the host
+        if (!g_client_hold || !g_is_host || *g_is_host) return;
+        auto* world = static_cast<uint8_t*>(world_ptr);
+        double local = *reinterpret_cast<double*>(world + kWorldLocalTime);
+        int n = far_logic::substeps_for(local, time_step, fixed, max_sub);
+        if (n < 2 || n > 4) return;
+        g_tick++;
+        g_st.ticks++;
+        maybe_log();
+        if (!solver_units_mode() || !mt_last_pair_cache() || *reinterpret_cast<uint8_t*>(world + kWorldSpecRestitution)) {
+            g_st.f_gate++;
+            return;
+        }
+        double players[kMaxPlayers][3];
+        int nremote = 0;
+        int np = players_snapshot(players, kMaxPlayers, &nremote);
+        if (np <= 0 || np - nremote < 1) { // this PC's own character first; without it, nothing is near-checked
+            g_st.f_no_host++;
+            return;
+        }
+        choose_client(world, players, 1);
+        if (g_held.empty()) {
+            g_st.f_held_empty++;
+            return;
+        }
+        if (!split_moving(world)) {
+            g_st.f_split++;
+            return;
+        }
+        g_world = world;
+        g_n = n;
+        g_active = true;
+        g_client_active = true;
+        g_st.active++;
+        g_st.groups += g_group_bodies.size();
+        g_st.bodies += g_held.size();
+        return;
+    }
     auto* world = static_cast<uint8_t*>(world_ptr);
     g_tick++;
     g_st.ticks++;
@@ -766,7 +936,15 @@ void far_physics_step_end(void* world, int steps, uint64_t cycles)
         if (!read_member(static_cast<const uint8_t*>(b), m)) continue;
         for (int p = 0; p < np; p++) {
             double dx = m.pos[0] - players[p][0], dy = m.pos[1] - players[p][1], dz = m.pos[2] - players[p][2];
-            if (dx * dx + dy * dy + dz * dz < kNearM * kNearM * 0.81) { // 900 m: the rule allowed only > 1000 m at the start
+            // 900 m: the rule allowed only > 1000 m at the start. Client mode measures boxes, not origins: a held box
+            // 40 m off at the start can't come within 20 m of a player's origin in one tick at sane speeds.
+            // A driven body ends a held step at its own target either way, so client mode only counts (a teleport can
+            // put a player next to one).
+            if (g_client_active) {
+                if (p == 0 && !box_far(static_cast<const uint8_t*>(b), players, 1, kClientNearM * 0.5)) g_st.chk_near++;
+                continue;
+            }
+            if (dx * dx + dy * dy + dz * dz < kNearM * kNearM * 0.81) {
                 g_st.chk_near++;
                 char buf[160];
                 snprintf(buf, sizeof buf, "a held body ended a step %.0f m from a player", std::sqrt(dx * dx + dy * dy + dz * dz));
@@ -838,6 +1016,11 @@ void far_physics_note_units(int skipped, int long_units)
 }
 void far_physics_solver_fallback()
 {
-    if (g_active) broken("the solver fell back to the game's own path during a held tick");
+    if (!g_active) return;
+    if (g_client_active) { // every held body is driven: solving it changes nothing (see client mode above)
+        g_st.client_fallbacks++;
+        return;
+    }
+    broken("the solver fell back to the game's own path during a held tick");
 }
 bool far_physics_on() { return g_setting != 0 && !g_broken; }

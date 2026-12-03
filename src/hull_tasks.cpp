@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "hull_rays.h"
 #include "game.h"
 #include "hooks.h"
@@ -21,6 +22,7 @@
 namespace {
 
 constexpr uintptr_t kQueueLoop = 0x14017d800;    // mm job queue worker (queue*)
+constexpr uintptr_t kQueuePush = 0x14017d720;    // mm job queue push (queue*, task*)
 constexpr uintptr_t kTaskStart = 0x1404bab00;    // (vehicle, queue, 12 more): queues the vehicle's hull tasks
 constexpr uintptr_t kMtxLock = 0x14095ab30;      // _Mtx_lock wrapper (mtx) -> 0 ok
 constexpr uintptr_t kMtxUnlock = 0x14095ab54;    // _Mtx_unlock (mtx)
@@ -39,7 +41,7 @@ constexpr uint8_t kRingFreeBytes[] = {0x74, 0x1A};
 
 using Loop_t = void (*)(uint8_t*);
 using Start_t = void (*)(void*, void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-                         uint64_t, uint64_t, uint64_t);
+                         uint64_t, uint64_t, uint64_t, uint64_t);
 using Mtx_t = int (*)(void*);
 using Unlock_t = void (*)(void*);
 using CndWait_t = int (*)(void*, void*);
@@ -48,6 +50,8 @@ using Name_t = void (*)(const char*);
 using Free_t = void (*)(void*);
 using Resize_t = void (*)(void*, uint32_t);
 
+using Push_t = void (*)(uint8_t*, uint8_t*);
+Push_t g_push_orig;
 Loop_t g_loop_orig;
 Start_t g_start_orig;
 Mtx_t g_lock;
@@ -62,6 +66,34 @@ int g_threads = 4;
 bool g_parallel = true;
 
 uintptr_t live(uintptr_t a) { return game_live(a); }
+
+// vehicle_tick queues whose worker is tick_queue_loop (a server makes another one, e.g. while saving, besides the
+// world's, whose worker started before SWML)
+std::mutex g_claim_mx;
+std::vector<uint8_t*> g_claimed;
+bool claimed(uint8_t* q)
+{
+    std::lock_guard<std::mutex> l(g_claim_mx);
+    return std::find(g_claimed.begin(), g_claimed.end(), q) != g_claimed.end();
+}
+// Push mode: the one unclaimed queue hull tasks are first pushed onto (the world's; other unclaimed queues keep the
+// game's push). Pushed from whichever thread runs the tick (the main thread while the world loads, then the update
+// thread), one at a time.
+bool g_push_mode = false, g_push_off = false, g_push_joins = false;
+uint8_t* g_push_queue = nullptr;
+// Once hull tasks may run outside run_task (push mode switched off: the game's worker runs them), hull_rays must not
+// defer casts again for the rest of the session, whatever queue starts later.
+std::atomic<bool> g_join_veto{false};
+
+bool is_tick_queue(const uint8_t* q)
+{
+    __try {
+        const char* name = *reinterpret_cast<const char* const*>(q + 0xe0);
+        return name && strcmp(name, "vehicle_tick") == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 void run_task(uint8_t* task)
 {
@@ -105,10 +137,10 @@ void note_bodies(uintptr_t vehicle) // keyed by the vehicle's body ring: one per
 }
 
 void start_detour(void* vehicle, void* queue, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9,
-                  uint64_t a10, uint64_t a11, uint64_t a12, uint64_t a13, uint64_t a14)
+                  uint64_t a10, uint64_t a11, uint64_t a12, uint64_t a13, uint64_t a14, uint64_t a15)
 {
     if (g_parallel && vehicle) note_bodies(reinterpret_cast<uintptr_t>(vehicle));
-    g_start_orig(vehicle, queue, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+    g_start_orig(vehicle, queue, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
 }
 
 // --- pool --------------------------------------------------------------------------------------------------------
@@ -265,18 +297,67 @@ void tick_queue_loop(uint8_t* q)
 
 void loop_detour(uint8_t* q)
 {
-    bool ours = false;
-    __try {
-        const char* name = *reinterpret_cast<const char* const*>(q + 0xe0);
-        ours = name && strcmp(name, "vehicle_tick") == 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        ours = false;
+    if (!is_tick_queue(q)) return g_loop_orig(q);
+    {
+        std::lock_guard<std::mutex> l(g_claim_mx);
+        g_claimed.push_back(q);
     }
-    if (!ours) return g_loop_orig(q);
+    if (!g_join_veto) hull_rays_task_join_ready(); // every hull task now starts in run_task
     g_set_name("vehicle_tick");
     swlog("hull tasks: queue %p (\"vehicle_tick\") worker started, %s", q,
           g_parallel ? "hull tasks on the pool, grouped by vehicle" : "serial (this loop, one task at a time)");
     tick_queue_loop(q);
+    std::lock_guard<std::mutex> l(g_claim_mx);
+    g_claimed.erase(std::remove(g_claimed.begin(), g_claimed.end(), q), g_claimed.end());
+}
+
+// Push mode (the vehicle_tick worker started before the worker hook): hull tasks go to the pool from the push.
+void push_detour(uint8_t* q, uint8_t* task)
+{
+    if (!g_push_mode || !task || !is_tick_queue(q) || claimed(q)) return g_push_orig(q, task);
+    const bool hull = *reinterpret_cast<const uintptr_t*>(task) == g_hull_vftable;
+    if (!g_push_queue) { // the first hull task pushed onto an unclaimed queue: that queue
+        if (!hull) return g_push_orig(q, task);
+        g_push_queue = q;
+    }
+    if (q != g_push_queue || g_push_off) {
+        if (hull && !g_join_veto.exchange(true)) { // a hull task for the game's own worker: no deferred casts from now on
+            hull_rays_task_join_off();
+            swlog("hull tasks: a hull task went to an unclaimed vehicle_tick queue's own worker (queue %p, thread %lu); "
+                  "hull rays no longer deferred", q, GetCurrentThreadId());
+        }
+        return g_push_orig(q, task);
+    }
+    if (!hull) {
+        g_push_off = true;
+        g_join_veto = true;
+        pool_wait_idle();
+        hull_rays_task_join_off();
+        swlog("hull tasks: a task of another kind (vtable %p) on the vehicle_tick queue; push mode off, every task to the "
+              "game's worker from now on", *reinterpret_cast<void* const*>(task));
+        return g_push_orig(q, task);
+    }
+    if (!g_push_joins) {
+        g_push_joins = true;
+        if (!g_join_veto) hull_rays_task_join_ready(); // from this task on, every hull task starts in run_task
+        swlog("hull tasks: queue %p (\"vehicle_tick\") already had its worker; hull tasks taken at the push, on the pool", q);
+    }
+    uintptr_t body = *reinterpret_cast<const uintptr_t*>(task + 0xb8), vehicle = 0;
+    {
+        std::lock_guard<std::mutex> l(g_owner_mx);
+        auto it = g_owner.find(body);
+        if (it != g_owner.end()) vehicle = it->second;
+    }
+    task[0xb0] = 1;
+    g_lock(task + 0x10);
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(task + 8), 0);
+    g_broadcast(task + 0x68);
+    g_unlock(task + 0x10);
+    // a body no vehicle noted: its own group (its only shared write, the vehicle's water-flow ring push, is locked)
+    pool_submit(vehicle ? vehicle : body, task);
+    std::lock_guard<std::mutex> l(g_pm);
+    (vehicle ? g_n_hull : g_n_untagged)++;
+    maybe_log_locked();
 }
 
 uint8_t* alloc_near(uintptr_t target, size_t size)
@@ -320,9 +401,41 @@ bool patch_jump(uintptr_t site, const uint8_t* stub, size_t len)
 
 // Lock byte at mem + 0; lock stub at mem + 64, unlock stub at mem + 128. No calls, no registers or flags changed
 // beyond what the replaced code and the instruction after it set (the next instruction at both sites writes the flags).
+// Dedicated server: the ring push in the server's own hull pass. The unlock bytes (the entry's last store, then the
+// jmp over the grow path's reload) once in .text; the lock bytes followed by "cmp ecx, r8d; jne" once in the 0x200
+// bytes before them.
+bool find_server_ring_push(uintptr_t* lock_site, uintptr_t* unlock_site)
+{
+    const uintptr_t u = native_find_pattern("F2 41 0F 11 40 18 EB 06");
+    if (!u) return false;
+    static const uint8_t lock_cmp[] = {0x8B, 0x4B, 0x10, 0x44, 0x8B, 0x43, 0x08, 0x41, 0x3B, 0xC8, 0x75};
+    const uint8_t* hit = nullptr;
+    for (const uint8_t* q = reinterpret_cast<const uint8_t*>(u - 0x200); q < reinterpret_cast<const uint8_t*>(u); q++)
+        if (!memcmp(q, lock_cmp, sizeof lock_cmp)) {
+            if (hit) return false;
+            hit = q;
+        }
+    uintptr_t fb = 0, fe = 0, gb = 0, ge = 0; // same function (fragment)
+    if (!hit || !native_function_bounds(u, &fb, &fe) || !native_function_bounds(reinterpret_cast<uintptr_t>(hit), &gb, &ge) || fb != gb)
+        return false;
+    *lock_site = reinterpret_cast<uintptr_t>(hit), *unlock_site = u;
+    return true;
+}
+
 bool patch_ring_lock()
 {
-    uintptr_t lock_site = live(kLockSite), unlock_site = live(kUnlockSite);
+    uintptr_t lock_site = 0, unlock_site = 0, lock_resume = 0, unlock_resume = 0;
+    if (dedicated_server()) {
+        if (!find_server_ring_push(&lock_site, &unlock_site)) {
+            game_code_missing("the hull pass's water-flow ring push on the server (not the expected code)");
+            return false;
+        }
+        lock_resume = lock_site + sizeof kLockBytes;
+        unlock_resume = unlock_site + sizeof kUnlockBytes + static_cast<int8_t>(kUnlockBytes[7]); // the jmp's target
+    } else {
+        lock_site = live(kLockSite), unlock_site = live(kUnlockSite), lock_resume = live(kLockResume), unlock_resume = live(kUnlockResume);
+    }
+    if (!lock_site || !unlock_site || !lock_resume || !unlock_resume) return false;
     if (memcmp(reinterpret_cast<const void*>(lock_site), kLockBytes, sizeof kLockBytes) != 0 ||
         memcmp(reinterpret_cast<const void*>(unlock_site), kUnlockBytes, sizeof kUnlockBytes) != 0) {
         swlog("hull tasks: FUN_14048ad30 differs from the expected build at the ring push; off");
@@ -352,7 +465,7 @@ bool patch_ring_lock()
         };
         memcpy(a, c, sizeof c);
         put32(a + 5, rip_rel(a + 3, 6, lockb));
-        put64(a + 31, live(kLockResume));
+        put64(a + 31, lock_resume);
     }
     uint8_t* b = mem + 128;
     {
@@ -364,7 +477,7 @@ bool patch_ring_lock()
         };
         memcpy(b, c, sizeof c);
         put32(b + 8, rip_rel(b + 6, 7, lockb));
-        put64(b + 19, live(kUnlockResume));
+        put64(b + 19, unlock_resume);
     }
     FlushInstructionCache(GetCurrentProcess(), mem, 4096);
     // unlock first: it only clears a byte nobody has set yet
@@ -412,12 +525,17 @@ bool install()
     g_set_name = game_ptr<Name_t>(kSetThreadName);
     g_free = game_ptr<Free_t>(kFree);
     g_resize = game_ptr<Resize_t>(kResize);
-    g_hull_vftable = reinterpret_cast<uintptr_t>(game_ptr<void*>(kHullTaskVftable));
+    g_hull_vftable = bullet_vtable(kHullTaskVftable, "threaded_tick_task@c_scene_vehicle_body");
+    if (!g_hull_vftable) return false;
     if (g_parallel && !patch_ring_lock()) g_parallel = false; // without the lock only the serial loop is safe
     if (!hook_game(kTaskStart, reinterpret_cast<void*>(&start_detour), reinterpret_cast<void**>(&g_start_orig)) ||
         !hook_game(kQueueLoop, reinterpret_cast<void*>(&loop_detour), reinterpret_cast<void**>(&g_loop_orig)))
         return false;
-    hull_rays_task_join_ready(); // every hull task now starts in run_task
+    // a server's vehicle_tick worker is running before this hook (logged when it is taken at the push instead)
+    if (g_parallel && dedicated_server()) {
+        if (!hook_game(kQueuePush, reinterpret_cast<void*>(&push_detour), reinterpret_cast<void**>(&g_push_orig))) return false;
+        g_push_mode = true;
+    }
     swlog("hull tasks: %s (\"hull tasks 5s\" lines)",
           g_parallel ? "vehicle bodies' air / water tasks on a pool, one vehicle per thread at a time" : "serial check mode");
     if (g_parallel) swlog("hull tasks: %d threads; the shared water-flow ring push in FUN_14048ad30 is locked", g_threads);
@@ -427,3 +545,11 @@ bool install()
 HookRegistrar reg{{"hull tasks", /*needs_known_build=*/true, &install}};
 
 } // namespace
+
+bool hull_tasks_push_hook(uintptr_t unit,uintptr_t* detour,uintptr_t* next)
+{
+    if(!g_push_orig||unit!=game_live_if_mapped(kQueuePush)) return false;
+    *detour=reinterpret_cast<uintptr_t>(&push_detour);
+    *next=reinterpret_cast<uintptr_t>(g_push_orig);
+    return true;
+}

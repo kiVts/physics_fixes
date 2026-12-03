@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "tri_empty.h"
 #include "game.h"
 #include "hooks.h"
@@ -119,9 +120,13 @@ bool install()
         return true;
     }
     g_margin = GetPrivateProfileIntW(L"narrowphase", L"tri_empty_margin_cm", 25, ini) / 100.0;
-    g_cb_vtbl = reinterpret_cast<uintptr_t>(game_ptr<void*>(kConvexTriangleCallbackVtbl));
-    if (!hook_game(kMeshDtor, reinterpret_cast<void*>(&dtor_detour), reinterpret_cast<void**>(&o_dtor))) return false;
-    if (!hook_game(kProcessAll, reinterpret_cast<void*>(&process_all_detour), reinterpret_cast<void**>(&o_process_all))) return false;
+    g_cb_vtbl = bullet_vtable(kConvexTriangleCallbackVtbl, "btConvexTriangleCallback");
+    if (!g_cb_vtbl || !bullet_all_found({{kMeshDtor, "btBvhTriangleMeshShape", 0}, {kProcessAll, "btBvhTriangleMeshShape", 15}}))
+        return false;
+    if (!hook_bullet(kMeshDtor, "btBvhTriangleMeshShape", 0, reinterpret_cast<void*>(&dtor_detour), reinterpret_cast<void**>(&o_dtor)))
+        return false;
+    if (!hook_bullet(kProcessAll, "btBvhTriangleMeshShape", 15, reinterpret_cast<void*>(&process_all_detour), reinterpret_cast<void**>(&o_process_all)))
+        return false;
     g_last_log.store(GetTickCount64());
     g_on = true;
     swlog("tri empty: convex vs mesh walks skipped while the convex's box stays inside a %.2f m grown box that reached no triangle "

@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -74,9 +75,19 @@ bool install()
         return true;
     }
     // Hooks go live together after every mod installed; a block from an arena can only exist after both are live.
-    if (!hook_game(kGameFree, reinterpret_cast<void*>(&free_fn), reinterpret_cast<void**>(&g_game_free)) ||
-        !hook_game(kGameAlloc, reinterpret_cast<void*>(&alloc_fn), reinterpret_cast<void**>(&g_game_alloc)))
+    if (dedicated_server()) {
+        uintptr_t alloc = 0, free = 0;
+        if (!bullet_game_allocators(&alloc, &free)) {
+            game_code_missing("the game's Bullet allocator thunks (btAlignedAllocSetCustomAligned's caller, bullet_rtti.h)");
+            return false;
+        }
+        if (!hook_address(free, reinterpret_cast<void*>(&free_fn), reinterpret_cast<void**>(&g_game_free)) ||
+            !hook_address(alloc, reinterpret_cast<void*>(&alloc_fn), reinterpret_cast<void**>(&g_game_alloc)))
+            return false;
+    } else if (!hook_game(kGameFree, reinterpret_cast<void*>(&free_fn), reinterpret_cast<void**>(&g_game_free)) ||
+               !hook_game(kGameAlloc, reinterpret_cast<void*>(&alloc_fn), reinterpret_cast<void**>(&g_game_alloc))) {
         return false;
+    }
     std::thread(log_loop).detach();
     swlog("bullet heap: on (%s): Bullet allocates from per-thread arenas (%d x %zu MB reserved at %p)",
           wine ? "Wine" : "heap=2", kArenas, g_heap.slice() >> 20, g_heap.base());

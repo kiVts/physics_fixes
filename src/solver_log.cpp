@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "phys_pool.h"
 #include "game.h"
 #include "hooks.h"
@@ -31,6 +32,10 @@ constexpr uintptr_t kSolveConstraints = 0x140134db0, kBuildIslands = 0x1400f4ff0
                     kProcessIsland = 0x140132b40, kFlushBatch = 0x140132f90, kSolveGroup = 0x14012f1c0,
                     kSetup = 0x14012c5b0, kIterations = 0x14012e370, kFinish = 0x14012e4a0, kSingleIteration = 0x14012db40,
                     kSolverCtor = 0x1401281d0, kAlignedAllocFn = 0x140cbf728;
+
+// found on a dedicated server (install); a game client uses the port data
+void* (*g_srv_ctor)(void*) = nullptr;
+void* g_srv_alloc_var = nullptr;
 
 constexpr size_t kInfoIterations = 0x28, kInfoSplitImpulse = 0x68, kInfoSolverMode = 0x90, kInfoBatch = 0x98,
                  kInfoResidual = 0xb0;
@@ -528,8 +533,10 @@ bool make_solvers(void* game_solver)
         g_solvers[0] = game_solver;
         return true;
     }
-    auto alloc = *game_ptr<void*(__cdecl**)(size_t, int)>(kAlignedAllocFn);
-    auto ctor = game_ptr<void*(__fastcall*)(void*)>(kSolverCtor);
+    using Alloc_t = void*(__cdecl*)(size_t, int);
+    using Ctor_t = void*(__fastcall*)(void*);
+    auto alloc = g_srv_alloc_var ? *static_cast<Alloc_t*>(g_srv_alloc_var) : *game_ptr<Alloc_t*>(kAlignedAllocFn);
+    auto ctor = g_srv_ctor ? reinterpret_cast<Ctor_t>(g_srv_ctor) : game_ptr<Ctor_t>(kSolverCtor);
     if (!alloc) return false;
     for (int s = 1; s < g_threads; s++) {
         void* mem = alloc(kSolverSize, 16);
@@ -1265,8 +1272,35 @@ bool install()
         {kFinish, reinterpret_cast<void*>(&finish_detour), reinterpret_cast<void**>(&o_finish)},
         {kSingleIteration, reinterpret_cast<void*>(&single_iteration_detour), reinterpret_cast<void**>(&o_single_iteration)},
     };
-    for (const auto& h : hooks)
-        if (!hook_game(h.at, h.detour, h.orig)) return false;
+    if (dedicated_server()) {
+        // every function found before the first hook
+        uintptr_t at[10] = {bullet_virtual(kSolveConstraints, "btDiscreteDynamicsWorld", 37),
+                            bullet_virtual(kProcessIsland, "InplaceSolverIslandCallback", 1),
+                            bullet_virtual(kSolveGroup, "btSequentialImpulseConstraintSolver", 2),
+                            bullet_virtual(kSetup, "btSequentialImpulseConstraintSolver", 10),
+                            bullet_virtual(kIterations, "btSequentialImpulseConstraintSolver", 11),
+                            bullet_virtual(kFinish, "btSequentialImpulseConstraintSolver", 8),
+                            bullet_virtual(kSingleIteration, "btSequentialImpulseConstraintSolver", 9)};
+        for (int i = 0; i < 7; i++)
+            if (!at[i]) return false;
+        uintptr_t build = 0, process = 0, flush = 0;
+        g_srv_ctor = reinterpret_cast<void* (*)(void*)>(bullet_rtti::class_constructor("btSequentialImpulseConstraintSolver"));
+        g_srv_alloc_var = bullet_aligned_alloc_var();
+        if (!bullet_island_functions(&build, &process, &flush) || !g_srv_ctor || !g_srv_alloc_var) {
+            game_code_missing("the solver's island functions / constructor / btAlignedAlloc pointer (bullet_rtti.h)");
+            return false;
+        }
+        at[7] = build, at[8] = process, at[9] = flush;
+        void* const detours[] = {hooks[0].detour, hooks[3].detour, hooks[5].detour, hooks[6].detour, hooks[7].detour,
+                                 hooks[8].detour, hooks[9].detour, hooks[1].detour, hooks[2].detour, hooks[4].detour};
+        void** const origs[] = {hooks[0].orig, hooks[3].orig, hooks[5].orig, hooks[6].orig, hooks[7].orig,
+                                hooks[8].orig, hooks[9].orig, hooks[1].orig, hooks[2].orig, hooks[4].orig};
+        for (int i = 0; i < 10; i++)
+            if (!hook_address(at[i], detours[i], origs[i])) return false;
+    } else {
+        for (const auto& h : hooks)
+            if (!hook_game(h.at, h.detour, h.orig)) return false;
+    }
     swlog("solver: %s%s, log %s (\"solver 5s\" blocks)",
           g_mode == Mode::kGame ? "game's own path" : g_mode == Mode::kSerial ? "islands collected, solved on the physics thread"
                                                                                  : "islands solved in parallel",

@@ -7,6 +7,7 @@ struct Audited { uint32_t build; uint64_t tail, mixer, antenna; };
 inline constexpr Audited audited[] = {
     {0x6ae31989, 0x2fd988f4c08c59c5ull, 0x45308935ff4b933cull, 0x17d8186f9e08b425ull},
     {0x6afb81d6, 0xe4bff04baa460a0dull, 0x534c8351f95b68fbull, 0x4755f1bd43d993cdull},
+    {0x6b0b0b98, 0xe4bff04baa460a0dull, 0x534c8351f95b68fbull, 0x4755f1bd43d993cdull},
 };
 inline constexpr uint32_t build = 0x6ae31989; // first audited build (kept for existing users)
 inline const Audited* audited_for(uint32_t game_build) {

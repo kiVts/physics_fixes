@@ -86,7 +86,7 @@ bool install()
     return true;
 }
 
-HookRegistrar reg{{"local player", /*needs_known_build=*/true, &install}};
+HookRegistrar reg{{"local player", /*needs_known_build=*/true, &install, HookSide::client}}; // a dedicated server has no local player
 
 } // namespace
 

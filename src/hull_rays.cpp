@@ -224,3 +224,8 @@ void hull_rays_join(HullJoin site)
 
 void hull_rays_loop_join_ready() { g_loop_join = true; }
 void hull_rays_task_join_ready() { g_task_join = true; }
+void hull_rays_task_join_off() // update thread (the only one that defers): nothing is deferred after the store
+{
+    g_task_join = false;
+    hull_rays_join(HullJoin::task);
+}

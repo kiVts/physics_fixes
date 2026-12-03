@@ -1,6 +1,6 @@
 #pragma once
 // Detours on audited code units that unlocked Lua accepts besides this mod's sink wrappers: this mod's own
-// _aligned_free detour when nothing else is chained behind it (own_alone), and the one other mod's detour: the SDK's flight-pass timer detour
+// _aligned_free, sprintf routing and string capacity detours when nothing else is chained behind them (own_alone), and the one other mod's detour: the SDK's flight-pass timer detour
 // (sdk/native_draw.h flight_timer_detour, installed by on_flight(), e.g. Realistic Aero's VLM overlay) on the game
 // timer. The SWML core's own clock hook is accepted separately (vehicle_mt.cpp lua_hook_ok).
 //
@@ -76,8 +76,9 @@ inline bool trampoline_into(const uint8_t* t, uintptr_t unit)
 
 using Pred = bool (*)(uintptr_t);
 
-// This mod's own detour on an audited unit (its _aligned_free detour, render_scratch.cpp / render_mt.cpp: thread-safe
-// from any thread, only its own leaf SRW locks, no world lock, no VM token, no game state): accepted when it is the
+// This mod's own detour on an audited unit (_aligned_free in render_scratch.cpp / render_mt.cpp, the sprintf routing
+// stub in fast_format.cpp, the string capacity check in serialize.cpp: thread-safe from any thread, at most their own
+// leaf locks and atomics, no world lock, no VM token, no game state): accepted when it is the
 // newest detour on `unit` and what it calls on (`next`, its original) is MinHook's trampoline back into the unit, i.e.
 // no other mod's detour runs behind it. nullptr = accepted, else why not. No fault handling: callers guard.
 inline const char* own_alone(uintptr_t detour, uintptr_t unit, uintptr_t own, uintptr_t next, Pred in_image)

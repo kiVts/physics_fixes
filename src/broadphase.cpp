@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -16,12 +17,13 @@ constexpr size_t kWorldBroadphase = 0x78, kWorldForceUpdateAll = 0x88, kBpDeferr
 int g_deferred = 0, g_active_only = 0;
 const void* g_seen_world = nullptr;
 bool g_bad_layout = false;
+uintptr_t g_set_aabb = 0; // btDbvtBroadphase::setAabb, live
 
 bool is_dbvt(const uint8_t* bp)
 {
     __try {
         auto vtable = *reinterpret_cast<const uintptr_t* const*>(bp);
-        return vtable && vtable[3] == reinterpret_cast<uintptr_t>(game_ptr(kDbvtSetAabb));
+        return vtable && g_set_aabb && vtable[3] == g_set_aabb;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -31,6 +33,7 @@ bool install()
 {
     g_deferred = GetPrivateProfileIntW(L"broadphase", L"deferred_pairs", 0, settings_ini());
     g_active_only = GetPrivateProfileIntW(L"broadphase", L"active_aabbs_only", 0, settings_ini());
+    if (g_deferred || g_active_only) g_set_aabb = bullet_virtual(kDbvtSetAabb, "btDbvtBroadphase", 3);
     swlog("broadphase: deferred_pairs=%d active_aabbs_only=%d (applied at each physics step)",
           g_deferred, g_active_only);
     return true;

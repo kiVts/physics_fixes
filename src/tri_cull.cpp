@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -73,7 +74,8 @@ bool install()
         return true;
     }
     g_slack = GetPrivateProfileIntW(L"narrowphase", L"tri_cull_slack_cm", 20, ini) / 100.0;
-    if (!hook_game(kProcessTriangle, reinterpret_cast<void*>(&process_detour), reinterpret_cast<void**>(&o_process))) return false;
+    if (!hook_bullet(kProcessTriangle, "btConvexTriangleCallback", 1, reinterpret_cast<void*>(&process_detour), reinterpret_cast<void**>(&o_process)))
+        return false;
     swlog("tri cull: convex vs mesh triangles off the convex's box plane by > %.2f m skipped (\"tri cull 5s\" lines)", g_slack);
     return true;
 }

@@ -91,7 +91,15 @@ struct Participant {
     bool open;
     uint64_t cycles;
     uint64_t start_delay; // from the update thread's go to this participant starting
+    // This run: generation << 2 | kPending until the participant starts (kRunning) or the update thread gives up on
+    // it (kSkipped: it started too late; the update thread draws its vehicles). One compare-exchange on the whole
+    // value decides, so a worker either runs the whole tick or none of it, and a worker woken for an older tick can
+    // never take a newer one that is still being prepared.
+    std::atomic<uint64_t> state{0};
+    bool second_pass = false; // the update thread's pass over the vehicles of skipped participants
 };
+constexpr uint64_t kPending = 0, kRunning = 1, kSkipped = 2;
+inline uint64_t run_state(uint64_t gen, uint64_t s) { return gen << 2 | s; }
 static_assert(offsetof(Participant, host_rsp) == 0 && offsetof(Participant, clone) == 8, "participant layout");
 
 using Resize_t = void(__fastcall*)(Ring* q, uint32_t capacity);
@@ -405,9 +413,21 @@ bool __fastcall group_detour(uintptr_t entry)
     if (!r) return false;
     bool mine;
     auto own = g_owner.find(entry);
-    if (own != g_owner.end()) {
+    if (p->second_pass) {
+        // only vehicles nobody drew: unassigned ones, and those of participants that were skipped
+        if (g >= kMaxGroups) return false;
+        if (own != g_owner.end() && own->second != p->index &&
+            (g_parts[own->second]->state.load(std::memory_order_acquire) & 3) != kSkipped)
+            return false;
+        uint32_t old = g_claim[g].load(std::memory_order_relaxed);
+        mine = old != g_stamp && g_claim[g].compare_exchange_strong(old, g_stamp, std::memory_order_acq_rel);
+    } else if (own != g_owner.end()) {
         mine = own->second == p->index;
-        if (mine && g < kMaxGroups) g_claim[g].store(g_stamp, std::memory_order_relaxed);
+        if (mine && g < kMaxGroups) {
+            // claimed like a first-come vehicle, so the update thread's second pass can never draw it again
+            uint32_t old = g_claim[g].load(std::memory_order_relaxed);
+            mine = old != g_stamp && g_claim[g].compare_exchange_strong(old, g_stamp, std::memory_order_acq_rel);
+        }
     } else if (g < kMaxGroups) {
         uint32_t old = g_claim[g].load(std::memory_order_relaxed);
         mine = old != g_stamp && g_claim[g].compare_exchange_strong(old, g_stamp, std::memory_order_acq_rel);
@@ -452,6 +472,8 @@ void prepare(Participant* p)
     p->group_counter = 0;
     p->segs.clear();
     p->open = false;
+    p->cycles = p->start_delay = 0;
+    p->second_pass = false;
 }
 
 __declspec(noinline) void run_participant(Participant* p)
@@ -506,6 +528,9 @@ DWORD WINAPI worker_main(void* arg)
         }
         if (g_gen.load(std::memory_order_acquire) == seen) continue; // no loop this time: sleep again
         seen = g_gen.load();
+        // Too late for this run (the update thread already drew this participant's vehicles): nothing to do.
+        uint64_t expected = run_state(seen, kPending);
+        if (!p->state.compare_exchange_strong(expected, run_state(seen, kRunning), std::memory_order_acq_rel)) continue;
         run_participant(p);
         g_done.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -609,6 +634,7 @@ void reset_shadows(Participant* p)
 struct Stats {
     uint64_t runs = 0, original = 0, cycles = 0, merge_cycles = 0, groups = 0, records = 0, events = 0, busiest = 0;
     uint64_t work = 0, delay = 0, assigned = 0, claimed = 0;
+    uint64_t skipped = 0, skipped_runs = 0; // workers that started too late, and the runs that had any
 } g_st;
 ULONGLONG g_window = 0;
 uint64_t g_window_tsc = 0;
@@ -633,6 +659,10 @@ void maybe_log()
         swlog("  balance: busiest thread %.0f%% of the average, slowest start %.3f ms after go; %.0f vehicles assigned from last tick's times, %.0f "
               "claimed first-come",
               g_st.work ? 100.0 * g_st.busiest * g_threads / g_st.work : 0.0, g_st.delay / cyc_ms / n, double(g_st.assigned) / n, double(g_st.claimed) / n);
+    if (g_mode == kParallel && g_st.skipped)
+        swlog("  late workers: %.0f run(s) of %.0f had workers that hadn't started 1 ms after go (no free core); %.0f skipped, "
+              "their vehicles drawn by the update thread instead of waited for",
+              double(g_st.skipped_runs), double(n), double(g_st.skipped));
     if (g_mode == kParallel)
         swlog("  heaps: %s, %.0f allocations/run from the threads' own heaps", g_heaps_wanted ? (free_hook_live() ? "own heap per thread" : "WAITING for the _aligned_free hook") : "off (prep_heaps=0)",
               double(g_arena_allocs.exchange(0)) / n);
@@ -683,6 +713,10 @@ extern "C" int __fastcall rp_run(Ctx* c)
     int n = g_mode == kParallel ? g_threads : 1;
     for (int i = 0; i < n; i++) prepare(g_parts[i]);
     assign_owners(n);
+    // this run's generation (only this thread advances g_gen); workers take it with a compare-exchange
+    const uint64_t gen = g_gen.load(std::memory_order_relaxed) + 1;
+    g_parts[0]->state.store(run_state(gen, kRunning), std::memory_order_relaxed);
+    for (int i = 1; i < n; i++) g_parts[i]->state.store(run_state(gen, kPending), std::memory_order_release);
 
     g_go_tsc.store(__rdtsc(), std::memory_order_relaxed);
     if (n > 1) {
@@ -694,8 +728,41 @@ extern "C" int __fastcall rp_run(Ctx* c)
         g_cv.notify_all();
     }
     run_participant(g_parts[0]); // the update thread is participant 0
-    if (n > 1)
-        wait_for_workers("render prep", [n] { return g_done.load(std::memory_order_acquire) == n - 1; });
+    if (n > 1) {
+        // A worker that hasn't started 1 ms after the go found no free core (Windows can leave a woken thread waiting
+        // a whole scheduler quantum, ~16 ms, while other programs use every core). It is skipped instead of waited
+        // for, and the update thread draws its vehicles in a second pass. Workers start ~0.02 ms after the go
+        // normally, so ordinary ticks never get here.
+        Participant* p0 = g_parts[0];
+        auto pending = [n, gen] {
+            for (int i = 1; i < n; i++)
+                if (g_parts[i]->state.load(std::memory_order_acquire) == run_state(gen, kPending)) return true;
+            return false;
+        };
+        while (pending() && __rdtsc() - g_go_tsc.load(std::memory_order_relaxed) < g_tsc_per_ms) _mm_pause();
+        int skipped = 0;
+        if (p0->group_counter < kMaxGroups) // every vehicle has a claim slot, so none can be drawn twice
+            for (int i = 1; i < n; i++) {
+                uint64_t expected = run_state(gen, kPending);
+                if (g_parts[i]->state.compare_exchange_strong(expected, run_state(gen, kSkipped), std::memory_order_acq_rel))
+                    skipped++;
+            }
+        if (skipped) {
+            const uint64_t first_cycles = p0->cycles, first_delay = p0->start_delay;
+            p0->group_counter = 0;
+            p0->second_pass = true;
+            run_participant(p0);
+            p0->second_pass = false;
+            p0->cycles += first_cycles;
+            p0->start_delay = first_delay;
+            g_st.skipped += skipped;
+            g_st.skipped_runs++;
+        }
+        int running = 0;
+        for (int i = 1; i < n; i++)
+            if (g_parts[i]->state.load(std::memory_order_acquire) == run_state(gen, kRunning)) running++;
+        wait_for_workers("render prep", [running] { return g_done.load(std::memory_order_acquire) == running; });
+    }
 
     uint64_t tm = __rdtsc();
     g_order.clear();
@@ -931,7 +998,7 @@ bool patch_jump(uintptr_t at, const uint8_t* expect, uint8_t* to)
 // The private heaps and the _aligned_malloc / _aligned_realloc (/ _aligned_free) hooks: one heap per render prep
 // participant (prep = parallel render prep with prep_heaps=1), plus one for the vehicle / world serializer
 // (serialize.cpp, [serialize] private_heap=1), which runs whatever the render prep mode.
-bool setup_heaps(const std::wstring& ini, bool prep)
+bool setup_heaps(const std::wstring& ini, bool prep, bool own_free = false)
 {
     bool ser = GetPrivateProfileIntW(L"serialize", L"private_heap", 1, ini.c_str()) != 0;
     g_upd_pool = GetPrivateProfileIntW(L"heap", L"update_pool", 0, ini.c_str()) != 0;
@@ -948,8 +1015,8 @@ bool setup_heaps(const std::wstring& ini, bool prep)
     if (g_upd_pool && (!g_nheaps || g_heaps[g_nheaps - 1] != kPoolMarker)) g_heaps[g_nheaps++] = kPoolMarker;
     bool ok = hook_game(kAlignedMalloc, reinterpret_cast<void*>(&amalloc_detour), reinterpret_cast<void**>(&g_amalloc_orig)) &&
               hook_game(kAlignedRealloc, reinterpret_cast<void*>(&arealloc_detour), reinterpret_cast<void**>(&g_arealloc_orig));
-    if (ok && !GetPrivateProfileIntW(L"render", L"scratch_buffers", 1, ini.c_str())) {
-        // render_scratch.cpp doesn't hook _aligned_free: do it here
+    if (ok && (own_free || !GetPrivateProfileIntW(L"render", L"scratch_buffers", 1, ini.c_str()))) {
+        // render_scratch.cpp doesn't hook _aligned_free (scratch_buffers=0, or a dedicated server): do it here
         ok = hook_game(kGameFree, reinterpret_cast<void*>(&afree_detour), reinterpret_cast<void**>(&g_afree_orig));
         if (ok) rp_free_hook_live();
     }
@@ -1071,6 +1138,16 @@ bool install()
     return true;
 }
 
-HookRegistrar reg{{"render_prep_loop", /*needs_known_build=*/true, &install}};
+HookRegistrar reg{{"render_prep_loop", /*needs_known_build=*/true, &install, HookSide::client}}; // render prep
+
+bool install_server_heaps()
+{
+    std::wstring ini = settings_ini();
+    setup_heaps(ini, false, /*own_free=*/true);
+    swlog("serializer heap (server): %s", g_ser_heap && g_free_hook_live.load() ? "private pool for vehicle / world writes"
+                                                                                : "off (shared heap)");
+    return true;
+}
+HookRegistrar reg_server_heaps{{"serialize_heap", /*needs_known_build=*/true, &install_server_heaps, HookSide::server}};
 
 } // namespace

@@ -206,6 +206,6 @@ bool install()
     return true;
 }
 
-HookRegistrar reg{{"overlap physics", /*needs_known_build=*/true, &install}};
+HookRegistrar reg{{"overlap physics", /*needs_known_build=*/true, &install, HookSide::client}}; // render prep
 
 } // namespace

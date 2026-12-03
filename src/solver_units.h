@@ -35,6 +35,12 @@ template <typename T> void dedupe(std::vector<T>& v, std::unordered_set<T>& seen
     v.resize(out);
 }
 
+template <typename W> auto merge_held(W* dst, const W* src, int) -> decltype(dst->held = dst->held && src->held, void())
+{
+    dst->held = dst->held && src->held;
+}
+template <typename W> void merge_held(W*, const W*, long) {}
+
 // WorkT has vectors bodies / manifolds / constraints (void*), int islands and uint64_t cost. Merges in place: the
 // surviving units stay in `order` (in their first position), folded ones are removed.
 template <typename WorkT> MergeStats merge_shared(std::vector<WorkT*>& order, const Access& a)
@@ -84,6 +90,7 @@ template <typename WorkT> MergeStats merge_shared(std::vector<WorkT*>& order, co
         dst->constraints.insert(dst->constraints.end(), src->constraints.begin(), src->constraints.end());
         dst->islands += src->islands;
         dst->cost += src->cost;
+        merge_held(dst, src, 0);
         touched[r] = true;
         st.merged_units++;
     }

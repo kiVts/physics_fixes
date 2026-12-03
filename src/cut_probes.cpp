@@ -407,7 +407,7 @@ bool install()
     return true;
 }
 
-HookRegistrar reg{{"probes", /*needs_known_build=*/true, &install}};
+HookRegistrar reg{{"probes", /*needs_known_build=*/true, &install, HookSide::client}}; // render prep cuts
 
 } // namespace
 

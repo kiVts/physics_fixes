@@ -176,21 +176,51 @@ void __fastcall zone12_detour(void* scene, void* a2, void* a3, void* a4)
     g_ghost_calls += g_ghosts.size();
 }
 
+// Dedicated server: zone 0x12 calls the ghost contacts function exactly once (its last loop).
+bool server_zone12_calls(uintptr_t zone12, uintptr_t ghost)
+{
+    DWORD64 image = 0;
+    const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(zone12, &image, nullptr);
+    if (!rf || image + rf->BeginAddress != zone12) return false;
+    int calls = 0;
+    for (const uint8_t* q = reinterpret_cast<const uint8_t*>(zone12); q + 5 <= reinterpret_cast<const uint8_t*>(image + rf->EndAddress); q++) {
+        if (*q != 0xE8) continue;
+        int32_t rel;
+        memcpy(&rel, q + 1, 4);
+        if (reinterpret_cast<uintptr_t>(q + 5) + rel == ghost) calls++;
+    }
+    return calls == 1;
+}
+
 bool install()
 {
     const wchar_t* ini = settings_ini();
     bool puppet_ghosts = GetPrivateProfileIntW(L"puppets", L"cull", 1, ini) && GetPrivateProfileIntW(L"puppets", L"cull_ghosts", 1, ini);
+    uintptr_t zone12 = 0, ghost = 0;
+    if (dedicated_server()) {
+        zone12 = game_live_server_native(0x6afb8253, 0x1400f44d0);
+        ghost = game_live_server_native(0x6afb8253, 0x1400ef780);
+        if (!zone12 || !ghost) return false; // logged and counted: not ported to this server build
+        if (!server_zone12_calls(zone12, ghost)) {
+            game_code_missing("zone 0x12's ghost contact loop on the server (not the expected code)");
+            return false;
+        }
+    } else {
+        zone12 = game_live(kZone12), ghost = game_live(kGhostContacts);
+        if (!zone12 || !ghost) return false;
+    }
     if (!GetPrivateProfileIntW(L"heat", L"cache_boxes", 1, ini)) {
         swlog("heat boxes: off in settings.ini");
         // The ghost hook alone, for the puppet cull (ghosts run in the game's own order, not deferred).
-        return !puppet_ghosts || hook_game(kGhostContacts, reinterpret_cast<void*>(&ghost_detour), reinterpret_cast<void**>(&o_ghost));
+        return !puppet_ghosts || hook_address(ghost, reinterpret_cast<void*>(&ghost_detour), reinterpret_cast<void**>(&o_ghost));
     }
     g_verify_every = static_cast<int>(GetPrivateProfileIntW(L"heat", L"verify_every", 64, ini));
     g_par_ghosts = mt_area(L"physics") && GetPrivateProfileIntW(L"heat", L"parallel_ghosts", 1, ini) != 0;
     g_ret = reinterpret_cast<uintptr_t>(game_ptr(kHeatFieldRet));
+    if (!g_ret) return false;
     if (!hook_game(kBox, reinterpret_cast<void*>(&box_detour), reinterpret_cast<void**>(&o_box)) ||
-        !hook_game(kZone12, reinterpret_cast<void*>(&zone12_detour), reinterpret_cast<void**>(&o_zone12)) ||
-        ((g_par_ghosts || puppet_ghosts) && !hook_game(kGhostContacts, reinterpret_cast<void*>(&ghost_detour), reinterpret_cast<void**>(&o_ghost))))
+        !hook_address(zone12, reinterpret_cast<void*>(&zone12_detour), reinterpret_cast<void**>(&o_zone12)) ||
+        ((g_par_ghosts || puppet_ghosts) && !hook_address(ghost, reinterpret_cast<void*>(&ghost_detour), reinterpret_cast<void**>(&o_ghost))))
         return false;
     if (g_par_ghosts) phys_pool_threads();
     swlog("heat boxes: vehicle bounding boxes for temperature queries cached per tick, re-checked every %d hits (\"heat boxes 5s\" lines)",

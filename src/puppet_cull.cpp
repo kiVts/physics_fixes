@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
@@ -20,6 +21,7 @@ constexpr size_t kWorldObjCount = 0x0c, kWorldObjData = 0x18;
 constexpr size_t kObjOrigin = 0x70, kObjShape = 0x188, kObjInternalType = 0x1f0, kObjUser = 0x1f8, kShapeType = 0x08;
 constexpr int kCoRigid = 2, kCoGhost = 4, kShapeSphere = 8, kShapeCapsule = 10;
 constexpr size_t kSceneOwner = 0xc0, kCharOwnerOffset = 0x5b0, kSceneRigid = 0xb8, kSceneGhost = 0x148;
+constexpr size_t kSceneVelocity = 0x98;
 constexpr size_t kCharLocal = 0x288, kCharSeat = 0x2100; // seat: world.cpp's ghost_owner reads the same
 constexpr size_t kBodySlots[] = {0x478, 0x480, 0x488}, kGhostSlots[] = {0x490, 0x498, 0x4a0};
 
@@ -35,6 +37,7 @@ const volatile uint8_t* g_is_host = nullptr;
 struct Sets {
     std::vector<const void*> puppet, local, puppet_ghost_scene;
     int local_chars = 0, local_walking = 0;
+    float own_speed = -1; // this PC's character's speed (m/s) after the last step, -1 unknown
     bool host = false; // host rule: puppet parts skip only dynamic rigid bodies
 };
 Sets g_sets[2];
@@ -103,6 +106,7 @@ void build(const uint8_t* world, Sets& s, const void* own)
     s.local.clear();
     s.puppet_ghost_scene.clear();
     s.local_chars = s.local_walking = 0;
+    s.own_speed = -1; // set below only from the own character as found in this world's objects (`own` can be stale)
     int n = rd<int>(world, kWorldObjCount);
     const uint8_t* const* objs = rd<const uint8_t* const*>(world, kWorldObjData);
     if (n <= 0 || n > 1000000 || !objs) return;
@@ -134,6 +138,12 @@ void build(const uint8_t* world, Sets& s, const void* own)
         const uint8_t* bt = scene ? rd<const uint8_t*>(scene, kSceneRigid) : nullptr;
         if (bt && rd<const uint8_t*>(bt, kObjUser) != scene) bt = nullptr;
         if (bt) g_seen.emplace_back(ch, bt);
+        if (ch == own && bt) {
+            const float vx = rd<float>(scene, kSceneVelocity), vy = rd<float>(scene, kSceneVelocity + 4),
+                        vz = rd<float>(scene, kSceneVelocity + 8);
+            const float v = std::sqrt(vx * vx + vy * vy + vz * vz);
+            if (std::isfinite(v)) s.own_speed = v;
+        }
         bool moved = flag_puppet && bt && moved_by_game(ch, bt);
         bool puppet = moved && ch != own;
         if (moved && !puppet) g_own_moved++;
@@ -348,6 +358,13 @@ int puppet_local_state()
     const Sets& s = g_sets[cur];
     if (s.host) return -1; // the host rule doesn't track it
     return s.local_chars == 0 ? 0 : s.local_walking ? 2 : 1;
+}
+
+float puppet_own_speed()
+{
+    int cur = g_cur.load(std::memory_order_acquire);
+    if (cur < 0 || g_sets[cur].host) return -1;
+    return g_sets[cur].own_speed;
 }
 
 bool puppet_skip_ghost(const void* scene_ghost)

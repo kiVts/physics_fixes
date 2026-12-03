@@ -158,7 +158,8 @@ bool install()
     g_mode = static_cast<int>(GetPrivateProfileIntW(L"overlap_query", L"mode", 1, settings_ini()));
     if (g_mode <= 0) return true;
     g_grow = game_ptr<Grow_t>(kRingGrow);
-    if (!g_grow || !hook_game(kQuery, reinterpret_cast<void*>(&query_detour), reinterpret_cast<void**>(&g_orig))) return false;
+    const uintptr_t query = dedicated_server() ? game_live_server_native(0x6afb8253,0x1400f5410) : game_live(kQuery);
+    if (!g_grow || !query || !hook_address(query, reinterpret_cast<void*>(&query_detour), reinterpret_cast<void**>(&g_orig))) return false;
     swlog("overlap query: %s (sphere overlap from the broadphase trees, read only)",
           g_mode == 2 ? "on" : "check (the game's answer is kept, ours compared)");
     return true;

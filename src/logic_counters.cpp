@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -112,7 +113,13 @@ bool install()
         swlog("logic counters: off in settings.ini");
         return true;
     }
-    auto* p = game_ptr<const uint8_t*>(kCountdown);
+    const bool server = dedicated_server();
+    auto* p = server ? reinterpret_cast<const uint8_t*>(bullet_rtti::slot_of("c_scene_vehicle_component_extended_base", 125))
+                     : game_ptr<const uint8_t*>(kCountdown);
+    if (server && !p) {
+        game_code_missing("c_scene_vehicle_component_extended_base's vtable slot 125 (logic-node countdowns)");
+        return false;
+    }
     if (!p || !match(p)) {
         swlog("logic counters: unexpected code at %llx; off", static_cast<unsigned long long>(kCountdown));
         return false;
@@ -123,7 +130,9 @@ bool install()
         swlog("logic counters: inconsistent offsets in the game's code; off");
         return false;
     }
-    if (!hook_game(kCountdown, reinterpret_cast<void*>(&countdown_detour), reinterpret_cast<void**>(&g_orig))) return false;
+    if (server ? !hook_address(reinterpret_cast<uintptr_t>(p), reinterpret_cast<void*>(&countdown_detour), reinterpret_cast<void**>(&g_orig))
+               : !hook_game(kCountdown, reinterpret_cast<void*>(&countdown_detour), reinterpret_cast<void**>(&g_orig)))
+        return false;
     swlog("logic counters: %s (ring +0x%x cap +0x%x first +0x%x count +0x%x, node counter +0x%x)",
           g_mode == 2 ? "A/B, 30 s each way" : "on", g_array, g_cap, g_first, g_count, g_ctr);
     return true;

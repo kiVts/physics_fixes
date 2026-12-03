@@ -148,6 +148,6 @@ bool install()
     return true;
 }
 
-HookRegistrar reg{{"render guard", /*needs_known_build=*/true, &install}};
+HookRegistrar reg{{"render guard", /*needs_known_build=*/true, &install, HookSide::client}}; // the render thread
 
 } // namespace

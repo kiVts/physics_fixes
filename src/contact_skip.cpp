@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -88,7 +89,7 @@ bool install()
         swlog("contact skip: off in settings.ini");
         return true;
     }
-    uintptr_t cb = game_live(kCallback), vt = game_live(kDispatcherVt);
+    uintptr_t cb = game_live(kCallback), vt = bullet_vtable(kDispatcherVt, "btCollisionDispatcher");
     if (!cb || !vt) return false;
     DWORD64 image = 0;
     PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(cb, &image, nullptr);

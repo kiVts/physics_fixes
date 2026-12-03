@@ -117,5 +117,5 @@ bool install() {
     swlog("sound profiler: channel references pinned while drawing names; sound releases serialized");
     return true;
 }
-HookRegistrar registration{{"sound profiler lifetime", false, &install}};
+HookRegistrar registration{{"sound profiler lifetime", false, &install, HookSide::client}}; // no sound on a server
 }

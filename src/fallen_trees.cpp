@@ -1,0 +1,624 @@
+
+#include "bullet_rtti.h"
+#include "game.h"
+#include "hooks.h"
+#include "log.h"
+#include "sdk.h"
+
+#include <windows.h>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+constexpr uintptr_t kTreeFall = 0x14055b500; // c_tree_manager: add a fallen tree (7+ arguments: 4 + stack 5..7)
+constexpr uintptr_t kSpinReply = 0x14022eb30; // c_server_to_client_event_sync_tree_velocity (queue, ID, float[3])
+constexpr size_t kRecord = 0xc8, kRecId = 0x00, kRecObject = 0x98, kRecTag = 0xa0, kObjTag = 0xc0;
+constexpr size_t kObjBody = 0xb8, kBodyType = 0x1f0, kBodyUser = 0x1f8, kBodyAngVel = 0x3b0;
+constexpr int kRigidBody = 2;
+constexpr uint32_t kMaxFallen = 0x32;
+constexpr double kMaxSpin = 20.0; // rad/s: a falling or rolling trunk stays well below
+
+using Fall_t = void(__fastcall*)(void*, void*, void*, void*, void*, void*, void*, void*);
+using SpinReply_t = void(__fastcall*)(void*, uint32_t, const float*);
+Fall_t g_orig = nullptr;
+SpinReply_t g_spin_orig = nullptr;
+size_t g_count = 0; // manager offset of the ring's count; data / capacity / head are at -0x10 / -8 / -4
+bool g_fix_tags = true;
+bool g_log_falls = false;
+constexpr size_t kGroupKey = 0x50, kGroupBase = 0xb8, kRecPos = 0x68;
+std::atomic<uint8_t*> g_manager{nullptr}; // the tree manager of the last fall (the one answering spin requests)
+std::atomic<uint64_t> g_fixed{0}, g_calls{0}, g_spin_live{0}, g_spin_stock{0};
+std::atomic<int> g_logged{0}, g_spin_logged{0};
+std::atomic<bool> g_unreadable{false};
+
+// --- launch limit ---
+constexpr uintptr_t kIntegrate = 0x140136210;
+constexpr size_t kWorldBodiesCount = 0x1c4, kWorldBodiesData = 0x1d0, kBodyFlags = 0x1a0, kBodyLinVel = 0x390;
+constexpr double kLaunchHorizontal = 1.5, kLaunchUp = 1.0, kLaunchSpin = 4.0; // m/s, m/s, rad/s
+constexpr int kMaxTracked = 64;
+using Integrate_t = void(__fastcall*)(void*, double);
+Integrate_t g_integrate_orig = nullptr;
+bool g_launch = false;
+ULONGLONG g_launch_ms = 4000;
+struct Tracked {
+    const void* obj; // the trunk's scene object: compared with bodies' back-pointers, never dereferenced
+    ULONGLONG until;     // launch cap ends
+    ULONGLONG fell;
+    ULONGLONG log_until; // contact log ends (fallen_tree_log; else == until)
+    uint32_t id;
+    bool limited;
+};
+constexpr ULONGLONG kContactLogMs = 10000; // a pushed host trunk was still sliding 8.5 s after its fall
+ULONGLONG keep_until(const Tracked& t) { return t.log_until > t.until ? t.log_until : t.until; }
+SRWLOCK g_tracked_lock = SRWLOCK_INIT;
+Tracked g_tracked[kMaxTracked];
+std::atomic<int> g_tracked_n{0};
+std::atomic<uint64_t> g_launch_limited{0}, g_launch_trunks{0};
+
+void track_fall(const void* obj, uint32_t id, ULONGLONG now)
+{
+    AcquireSRWLockExclusive(&g_tracked_lock);
+    int n = g_tracked_n.load(std::memory_order_relaxed), w = 0;
+    for (int i = 0; i < n; i++)
+        if (keep_until(g_tracked[i]) > now) g_tracked[w++] = g_tracked[i];
+    if (w == kMaxTracked) { // full of live entries: drop the oldest
+        for (int i = 1; i < w; i++) g_tracked[i - 1] = g_tracked[i];
+        w--;
+    }
+    g_tracked[w++] = Tracked{obj, now + g_launch_ms, now, g_log_falls ? now + kContactLogMs : now + g_launch_ms, id, false};
+    g_tracked_n.store(w, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_tracked_lock);
+}
+
+// Caps one body's velocities; true if anything was capped.
+bool limit_body(uint8_t* body)
+{
+    double* v = reinterpret_cast<double*>(body + kBodyLinVel);
+    double* w = reinterpret_cast<double*>(body + kBodyAngVel);
+    bool capped = false;
+    const double h = std::sqrt(v[0] * v[0] + v[2] * v[2]); // Y is up
+    if (h > kLaunchHorizontal) {
+        v[0] *= kLaunchHorizontal / h;
+        v[2] *= kLaunchHorizontal / h;
+        capped = true;
+    }
+    if (v[1] > kLaunchUp) {
+        v[1] = kLaunchUp;
+        capped = true;
+    }
+    const double s = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+    if (s > kLaunchSpin) {
+        for (int k = 0; k < 3; k++) w[k] *= kLaunchSpin / s;
+        capped = true;
+    }
+    return capped;
+}
+
+// --- contact log (fallen_tree_log): what touches a fresh trunk, read from the dispatcher's manifolds after the solver
+// ran and before integration. Layouts as solver_log.cpp / cut_probes.cpp use them.
+constexpr ULONGLONG kContactLogEveryMs = 250;
+constexpr size_t kWorldDispatcher = 0x28;               // btCollisionWorld::m_dispatcher1
+constexpr int kDispNumManifolds = 8, kDispManifold = 9;
+constexpr size_t kManBody0 = 0x5d0, kManBody1 = 0x5d8, kManCount = 0x5e0, kManPoints = 0x10, kPointStride = 0x170,
+                 kPointNormalOnB = 0x80, kPointDistance = 0xa0; // btPersistentManifold, btManifoldPoint (doubles)
+constexpr size_t kObjOrigin = 0x70, kObjShape = 0x188;
+constexpr int kShapeCompound = 31, kMaxContactsLogged = 6;
+
+const char* body_kind(const uint8_t* body)
+{
+    const int flags = *reinterpret_cast<const int*>(body + kBodyFlags);
+    if (flags & 1) return "static";
+    if (flags & 2) return "kinematic";
+    if (*reinterpret_cast<const int*>(body + kBodyType) != kRigidBody) return "other";
+    const uint8_t* shape = *reinterpret_cast<const uint8_t* const*>(body + kObjShape);
+    return shape && *reinterpret_cast<const int*>(shape + 8) == kShapeCompound ? "vehicle" : "dynamic";
+}
+
+struct ContactSeen {
+    const void* obj;
+    ULONGLONG at;
+};
+ContactSeen g_contact_seen[kMaxTracked]; // the physics thread's own: when each trunk's contacts were last logged
+
+// One line per tracked trunk every kContactLogEveryMs: its own velocity, then each body touching it (kind, address,
+// position, velocity, deepest point, the direction that contact pushes the trunk).
+void log_contacts(uint8_t* world, const Tracked* live, int n, ULONGLONG now)
+{
+    bool due[kMaxTracked] = {};
+    int any = 0;
+    for (int t = 0; t < n; t++) {
+        int s = 0;
+        while (s < kMaxTracked && g_contact_seen[s].obj != live[t].obj) s++;
+        if (s < kMaxTracked && now - g_contact_seen[s].at < kContactLogEveryMs) continue;
+        if (s == kMaxTracked) { // a new trunk: reuse the oldest slot
+            s = 0;
+            for (int i = 1; i < kMaxTracked; i++)
+                if (g_contact_seen[i].at < g_contact_seen[s].at) s = i;
+        }
+        g_contact_seen[s] = ContactSeen{live[t].obj, now};
+        due[t] = true;
+        any++;
+    }
+    if (!any) return;
+    __try {
+        void* disp = *reinterpret_cast<void**>(world + kWorldDispatcher);
+        if (!disp) return;
+        const uintptr_t* vt = *reinterpret_cast<const uintptr_t* const*>(disp);
+        const int count = reinterpret_cast<int(__fastcall*)(void*)>(vt[kDispNumManifolds])(disp);
+        auto manifold = reinterpret_cast<const uint8_t*(__fastcall*)(void*, int)>(vt[kDispManifold]);
+        for (int t = 0; t < n; t++) {
+            if (!due[t]) continue;
+            char line[1024];
+            int len = 0, found = 0;
+            const uint8_t* trunk = nullptr;
+            for (int i = 0; i < count; i++) {
+                const uint8_t* m = manifold(disp, i);
+                const int points = m ? *reinterpret_cast<const int*>(m + kManCount) : 0;
+                if (points <= 0 || points > 4) continue;
+                const uint8_t* b0 = *reinterpret_cast<const uint8_t* const*>(m + kManBody0);
+                const uint8_t* b1 = *reinterpret_cast<const uint8_t* const*>(m + kManBody1);
+                const bool first = b0 && *reinterpret_cast<const void* const*>(b0 + kBodyUser) == live[t].obj;
+                if (!first && !(b1 && *reinterpret_cast<const void* const*>(b1 + kBodyUser) == live[t].obj)) continue;
+                trunk = first ? b0 : b1;
+                const uint8_t* other = first ? b1 : b0;
+                if (!other) continue;
+                // deepest point; normalWorldOnB points from body1 towards body0, so it pushes body0 along it
+                int deepest = 0;
+                for (int p = 1; p < points; p++)
+                    if (*reinterpret_cast<const double*>(m + kManPoints + p * kPointStride + kPointDistance) <
+                        *reinterpret_cast<const double*>(m + kManPoints + deepest * kPointStride + kPointDistance))
+                        deepest = p;
+                const uint8_t* point = m + kManPoints + deepest * kPointStride;
+                const double* nb = reinterpret_cast<const double*>(point + kPointNormalOnB);
+                const double sign = first ? 1.0 : -1.0;
+                const double* at = reinterpret_cast<const double*>(other + kObjOrigin);
+                const bool rigid = *reinterpret_cast<const int*>(other + kBodyType) == kRigidBody;
+                const double* v = reinterpret_cast<const double*>(other + kBodyLinVel);
+                if (found++ >= kMaxContactsLogged) continue;
+                const int w = snprintf(line + len, sizeof line - len,
+                                       "; %s %p at %.1f,%.1f,%.1f v %.2f,%.2f,%.2f, %d pts, depth %.3f, pushes %.2f,%.2f,%.2f",
+                                       body_kind(other), static_cast<const void*>(other), at[0], at[1], at[2],
+                                       rigid ? v[0] : 0.0, rigid ? v[1] : 0.0, rigid ? v[2] : 0.0, points,
+                                       *reinterpret_cast<const double*>(point + kPointDistance), sign * nb[0] + 0.0,
+                                       sign * nb[1] + 0.0, sign * nb[2] + 0.0); // + 0.0: no "-0.00"
+                if (w > 0 && w < int(sizeof line) - len) len += w;
+            }
+            if (!trunk) {
+                swlog("fallen trees: trunk %u at +%.2f s: no contacts", live[t].id, (now - live[t].fell) / 1000.0);
+                continue;
+            }
+            const double* p = reinterpret_cast<const double*>(trunk + kObjOrigin);
+            const double* v = reinterpret_cast<const double*>(trunk + kBodyLinVel);
+            swlog("fallen trees: trunk %u at +%.2f s at %.1f,%.1f,%.1f v %.2f,%.2f,%.2f, %d contacts%s%s", live[t].id,
+                  (now - live[t].fell) / 1000.0, p[0], p[1], p[2], v[0], v[1], v[2], found, line,
+                  found > kMaxContactsLogged ? " (more not shown)" : "");
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        swlog("fallen trees: contact log stopped (unreadable manifold)");
+        g_log_falls = false;
+    }
+}
+
+// Before a sub-step's integration: caps the tracked trunks' bodies among the world's moving bodies. Returns how many
+// bodies were capped.
+int limit_launches(uint8_t* world, ULONGLONG now)
+{
+    Tracked live[kMaxTracked];
+    int n = 0;
+    AcquireSRWLockShared(&g_tracked_lock);
+    const int total = g_tracked_n.load(std::memory_order_relaxed);
+    for (int i = 0; i < total; i++)
+        if (keep_until(g_tracked[i]) > now) live[n++] = g_tracked[i];
+    ReleaseSRWLockShared(&g_tracked_lock);
+    if (n != total) { // some expired: drop them so an idle world goes back to costing nothing
+        AcquireSRWLockExclusive(&g_tracked_lock);
+        int m = g_tracked_n.load(std::memory_order_relaxed), w = 0;
+        for (int i = 0; i < m; i++)
+            if (keep_until(g_tracked[i]) > now) g_tracked[w++] = g_tracked[i];
+        g_tracked_n.store(w, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_tracked_lock);
+    }
+    if (!n) return 0;
+    if (g_log_falls) log_contacts(world, live, n, now); // before the cap: the velocities the solver left
+    int capped = 0;
+    __try {
+        const int count = *reinterpret_cast<int*>(world + kWorldBodiesCount);
+        auto* const* bodies = *reinterpret_cast<uint8_t* const* const*>(world + kWorldBodiesData);
+        if (!bodies || count <= 0 || count > 1000000) return 0;
+        for (int b = 0; b < count; b++) {
+            uint8_t* body = bodies[b];
+            if (!body) continue;
+            const void* obj = *reinterpret_cast<void* const*>(body + kBodyUser);
+            int t = 0;
+            while (t < n && live[t].obj != obj) t++;
+            if (t == n || !g_launch || live[t].until <= now || *reinterpret_cast<int*>(body + kBodyType) != kRigidBody ||
+                (*reinterpret_cast<uint8_t*>(body + kBodyFlags) & 3) != 0)
+                continue;
+            if (limit_body(body)) {
+                capped++;
+                if (!live[t].limited) {
+                    live[t].limited = true;
+                    g_launch_trunks.fetch_add(1, std::memory_order_relaxed);
+                    AcquireSRWLockExclusive(&g_tracked_lock);
+                    const int m = g_tracked_n.load(std::memory_order_relaxed);
+                    for (int i = 0; i < m; i++)
+                        if (g_tracked[i].obj == obj) g_tracked[i].limited = true;
+                    ReleaseSRWLockExclusive(&g_tracked_lock);
+                    if (g_log_falls) swlog("fallen trees: trunk %u's launch limited", live[t].id);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return capped;
+    }
+    g_launch_limited.fetch_add(uint64_t(capped), std::memory_order_relaxed);
+    return capped;
+}
+
+constexpr size_t kWorldBroadphase = 0x78, kBpPairCache = 0xa0, kCacheFilter = 0x28, kProxyObject = 0x00,
+                 kProxyGroup = 0x08, kProxyMask = 0x0c;
+constexpr int kTagTrunk = 0xb, kTagVehicle = 1;
+bool g_vehicle_filter = false;
+std::atomic<uint64_t> g_vehicle_pairs_refused{0};
+uintptr_t g_bp_vtable = 0, g_cache_vtable = 0;
+const void* g_filtered_cache = nullptr;
+bool g_filter_conflict_logged = false;
+
+int proxy_tag(const uint8_t* proxy, const uint8_t** body_out, const uint8_t** scene_out, const uint8_t** tag_out)
+{
+    const auto* body = *reinterpret_cast<const uint8_t* const*>(proxy + kProxyObject);
+    if (!body) return -1;
+    const auto* scene = *reinterpret_cast<const uint8_t* const*>(body + kBodyUser);
+    if (!scene) return -1;
+    const auto* tag = *reinterpret_cast<const uint8_t* const*>(scene + kObjTag);
+    if (!tag) return -1;
+    *body_out = body;
+    *scene_out = scene;
+    *tag_out = tag;
+    return *reinterpret_cast<const int*>(tag);
+}
+
+bool is_fallen_trunk(const uint8_t* proxy)
+{
+    const uint8_t *body, *scene, *tag;
+    return proxy_tag(proxy, &body, &scene, &tag) == kTagTrunk &&
+           *reinterpret_cast<const uint8_t* const*>(tag - kRecTag + kRecObject) == scene;
+}
+
+bool is_vehicle(const uint8_t* proxy)
+{
+    const uint8_t *body, *scene, *tag;
+    if (proxy_tag(proxy, &body, &scene, &tag) != kTagVehicle) return false;
+    if (*reinterpret_cast<const int*>(body + kBodyType) != kRigidBody || (*reinterpret_cast<const int*>(body + kBodyFlags) & 3))
+        return false;
+    const auto* shape = *reinterpret_cast<const uint8_t* const*>(body + kObjShape);
+    return shape && *reinterpret_cast<const int*>(shape + 8) == kShapeCompound;
+}
+
+// True: the pair is a fallen trunk and a vehicle body (either order). Unreadable objects: false (stock answer).
+bool trunk_and_vehicle(const uint8_t* a, const uint8_t* b)
+{
+    __try {
+        return (is_fallen_trunk(a) && is_vehicle(b)) || (is_fallen_trunk(b) && is_vehicle(a));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct VehicleTrunkFilter {
+    virtual ~VehicleTrunkFilter() = default;
+    virtual bool need_broadphase_collision(const uint8_t* p0, const uint8_t* p1) const
+    {
+        // the stock test (needsBroadphaseCollision without a callback)
+        if (!(*reinterpret_cast<const int*>(p0 + kProxyGroup) & *reinterpret_cast<const int*>(p1 + kProxyMask)) ||
+            !(*reinterpret_cast<const int*>(p1 + kProxyGroup) & *reinterpret_cast<const int*>(p0 + kProxyMask)))
+            return false;
+        if (trunk_and_vehicle(p0, p1)) {
+            g_vehicle_pairs_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }
+};
+VehicleTrunkFilter g_vehicle_trunk_filter;
+
+// Physics thread, before each sub-step's integration: put the filter on the world's pair cache if it has none.
+void ensure_vehicle_filter(uint8_t* world)
+{
+    __try {
+        auto* bp = *reinterpret_cast<uint8_t**>(world + kWorldBroadphase);
+        if (!bp || *reinterpret_cast<uintptr_t*>(bp) != g_bp_vtable) return;
+        auto* cache = *reinterpret_cast<uint8_t**>(bp + kBpPairCache);
+        if (!cache || *reinterpret_cast<uintptr_t*>(cache) != g_cache_vtable) return;
+        void*& slot = *reinterpret_cast<void**>(cache + kCacheFilter);
+        if (slot == &g_vehicle_trunk_filter) return;
+        if (slot) {
+            if (!g_filter_conflict_logged) {
+                g_filter_conflict_logged = true;
+                swlog("fallen trees: the pair cache already has an overlap filter (%p); vehicles keep moving trunks", slot);
+            }
+            return;
+        }
+        slot = &g_vehicle_trunk_filter;
+        if (g_filtered_cache != cache) {
+            g_filtered_cache = cache;
+            swlog("fallen trees: vehicles no longer move fallen trunks (overlap filter on pair cache %p), as on vanilla clients",
+                  static_cast<void*>(cache));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __fastcall integrate_launch_detour(void* world, double dt)
+{
+    if (g_vehicle_filter) ensure_vehicle_filter(static_cast<uint8_t*>(world));
+    if (g_tracked_n.load(std::memory_order_acquire)) limit_launches(static_cast<uint8_t*>(world), GetTickCount64());
+    g_integrate_orig(world, dt);
+}
+
+// The live angular velocity of fallen trunk `id` in manager `m`'s ring; false = not found / not trustworthy.
+bool live_spin(uint8_t* m, uint32_t id, float out[3])
+{
+    __try {
+        auto* data = *reinterpret_cast<uint8_t**>(m + g_count - 0x10);
+        const uint32_t cap = *reinterpret_cast<uint32_t*>(m + g_count - 8);
+        const uint32_t head = *reinterpret_cast<uint32_t*>(m + g_count - 4);
+        const uint32_t count = *reinterpret_cast<uint32_t*>(m + g_count);
+        if (!data || !cap || count > cap || count > 4 * kMaxFallen) return false;
+        for (uint32_t i = 0; i < count; i++) {
+            uint8_t* rec = data + size_t((head + i) % cap) * kRecord;
+            if (*reinterpret_cast<uint32_t*>(rec + kRecId) != id) continue;
+            auto* obj = *reinterpret_cast<uint8_t**>(rec + kRecObject);
+            if (!obj) return false;
+            auto* body = *reinterpret_cast<uint8_t**>(obj + kObjBody);
+            if (!body || *reinterpret_cast<uint8_t**>(body + kBodyUser) != obj ||
+                *reinterpret_cast<int*>(body + kBodyType) != kRigidBody)
+                return false;
+            double w[3];
+            memcpy(w, body + kBodyAngVel, sizeof w);
+            if (!std::isfinite(w[0]) || !std::isfinite(w[1]) || !std::isfinite(w[2])) return false;
+            const double mag = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+            const double scale = mag > kMaxSpin ? kMaxSpin / mag : 1.0;
+            for (int k = 0; k < 3; k++) out[k] = static_cast<float>(w[k] * scale);
+            return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return false;
+}
+
+void __fastcall spin_reply_detour(void* queue, uint32_t id, const float* stock)
+{
+    float live[3];
+    uint8_t* m = g_manager.load(std::memory_order_acquire);
+    if (m && live_spin(m, id, live)) {
+        const uint64_t n = g_spin_live.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (g_log_falls || g_spin_logged.fetch_add(1, std::memory_order_relaxed) < 5)
+            swlog("fallen trees: trunk %u's spin answered with the host's %.2f, %.2f, %.2f rad/s (%llu live, %llu stock)",
+                  id, live[0], live[1], live[2], static_cast<unsigned long long>(n),
+                  static_cast<unsigned long long>(g_spin_stock.load(std::memory_order_relaxed)));
+        g_spin_orig(queue, id, live);
+        return;
+    }
+    g_spin_stock.fetch_add(1, std::memory_order_relaxed);
+    if (g_log_falls) swlog("fallen trees: trunk %u's spin answered with the stock vector (not found / not trustworthy)", id);
+    g_spin_orig(queue, id, stock);
+}
+
+// The scene object of the ring's newest record if it is trunk `id` (the fall just added it), else null.
+const void* newest_trunk(uint8_t* m, uint32_t id)
+{
+    __try {
+        auto* data = *reinterpret_cast<uint8_t**>(m + g_count - 0x10);
+        const uint32_t cap = *reinterpret_cast<uint32_t*>(m + g_count - 8);
+        const uint32_t head = *reinterpret_cast<uint32_t*>(m + g_count - 4);
+        const uint32_t count = *reinterpret_cast<uint32_t*>(m + g_count);
+        if (!data || !cap || !count || count > cap) return nullptr;
+        uint8_t* rec = data + size_t((head + count - 1) % cap) * kRecord;
+        if (*reinterpret_cast<uint32_t*>(rec + kRecId) != id) return nullptr;
+        return *reinterpret_cast<void**>(rec + kRecObject);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// One line per fall: what the host broadcasts (group key, index, ID), where its standing tree was, where the trunk
+// record starts. Returns false if anything wasn't readable (logged as such).
+bool describe_fall(uint8_t* m, uint8_t* group, uint32_t index, uint32_t id, char* out, size_t size)
+{
+    __try {
+        int32_t key[2];
+        memcpy(key, group + kGroupKey, sizeof key);
+        double base[3];
+        memcpy(base, group + kGroupBase, sizeof base);
+        auto* tdata = *reinterpret_cast<uint8_t**>(group);
+        const uint32_t tcap = *reinterpret_cast<uint32_t*>(group + 8);
+        const uint32_t thead = *reinterpret_cast<uint32_t*>(group + 0xc);
+        const uint32_t tcount = *reinterpret_cast<uint32_t*>(group + 0x10);
+        double tree[3] = {base[0], base[1], base[2]};
+        if (tdata && tcap && index < tcount) {
+            const float* t = reinterpret_cast<const float*>(tdata + size_t((thead + index) % tcap) * 0x10);
+            for (int k = 0; k < 3; k++) tree[k] += t[k];
+        }
+        double rec_pos[3] = {};
+        bool found = false;
+        auto* data = *reinterpret_cast<uint8_t**>(m + g_count - 0x10);
+        const uint32_t cap = *reinterpret_cast<uint32_t*>(m + g_count - 8);
+        const uint32_t head = *reinterpret_cast<uint32_t*>(m + g_count - 4);
+        const uint32_t count = *reinterpret_cast<uint32_t*>(m + g_count);
+        if (data && cap && count && count <= cap) {
+            uint8_t* rec = data + size_t((head + count - 1) % cap) * kRecord;
+            if (*reinterpret_cast<uint32_t*>(rec + kRecId) == id) {
+                memcpy(rec_pos, rec + kRecPos, sizeof rec_pos);
+                found = true;
+            }
+        }
+        snprintf(out, size,
+                 "fell id=%u key=%d,%d index=%u/%u tree=%.2f,%.2f,%.2f record=%s%.2f,%.2f,%.2f ring=%u", id, key[0],
+                 key[1], index, tcount, tree[0], tree[1], tree[2], found ? "" : "(not added) ", rec_pos[0], rec_pos[1],
+                 rec_pos[2], count);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        snprintf(out, size, "fell id=%u index=%u: group or ring not readable", id, index);
+        return false;
+    }
+}
+
+int fix(uint8_t* m)
+{
+    int fixed = 0;
+    __try {
+        auto* data = *reinterpret_cast<uint8_t**>(m + g_count - 0x10);
+        const uint32_t cap = *reinterpret_cast<uint32_t*>(m + g_count - 8);
+        const uint32_t head = *reinterpret_cast<uint32_t*>(m + g_count - 4);
+        const uint32_t count = *reinterpret_cast<uint32_t*>(m + g_count);
+        if (!data || !cap || count > cap || count > 4 * kMaxFallen) return 0;
+        for (uint32_t i = 0; i < count; i++) {
+            uint8_t* rec = data + size_t((head + i) % cap) * kRecord;
+            auto* obj = *reinterpret_cast<uint8_t**>(rec + kRecObject);
+            if (!obj) continue;
+            auto*& tag = *reinterpret_cast<uint8_t**>(obj + kObjTag);
+            if (tag != rec + kRecTag) {
+                tag = rec + kRecTag;
+                fixed++;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (!g_unreadable.exchange(true)) swlog("fallen trees: the tree manager's ring wasn't readable; left as it was");
+        return 0;
+    }
+    return fixed;
+}
+
+void __fastcall fall_detour(void* m, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7, void* a8)
+{
+    g_orig(m, a2, a3, a4, a5, a6, a7, a8);
+    g_calls.fetch_add(1, std::memory_order_relaxed);
+    g_manager.store(static_cast<uint8_t*>(m), std::memory_order_release);
+    if (g_launch || (g_log_falls && g_integrate_orig)) // the cap, and the contact log (both run before integration)
+        if (const void* obj = newest_trunk(static_cast<uint8_t*>(m), static_cast<uint32_t>(uintptr_t(a4))))
+            track_fall(obj, static_cast<uint32_t>(uintptr_t(a4)), GetTickCount64());
+    if (g_log_falls && a2) {
+        char line[256];
+        describe_fall(static_cast<uint8_t*>(m), static_cast<uint8_t*>(a2), static_cast<uint32_t>(uintptr_t(a3)),
+                      static_cast<uint32_t>(uintptr_t(a4)), line, sizeof line);
+        swlog("fallen trees: %s", line);
+    }
+    if (!g_fix_tags) return;
+    if (const int n = fix(static_cast<uint8_t*>(m))) {
+        const uint64_t total = g_fixed.fetch_add(uint64_t(n)) + uint64_t(n);
+        if (g_logged.fetch_add(1) < 5)
+            swlog("fallen trees: %d trunk(s) pointed at moved records again (%llu so far, %llu trees fallen)", n,
+                  static_cast<unsigned long long>(total), static_cast<unsigned long long>(g_calls.load()));
+    }
+}
+
+size_t ring_count_offset(const uint8_t* f, size_t n)
+{
+    size_t disp = 0;
+    bool stride = false, lea_tag = false, store_tag = false;
+    for (size_t i = 0; i + 6 <= n; i++) { // opcode, ModRM, disp32 (+ imm8 for the compare)
+        const uint8_t op = f[i], modrm = f[i + 1];
+        uint32_t d;
+        memcpy(&d, f + i + 2, 4);
+        if (op == 0x83 && (modrm & 0xF8) == 0xB8 && (modrm & 7) != 4 && i + 7 <= n && f[i + 6] == kMaxFallen) {
+            if (d < 0x40 || d > 0x1000 || (disp && disp != d)) return 0;
+            disp = d;
+        }
+        if (op == 0x69 && (modrm & 0xC0) == 0xC0 && d == kRecord) stride = true;
+        if (op == 0x8D && (modrm & 0xC0) == 0x80 && (modrm & 7) != 4 && d == kRecTag) lea_tag = true;
+        if (op == 0x89 && (modrm & 0xC0) == 0x80 && (modrm & 7) != 4 && d == kObjTag) store_tag = true;
+    }
+    return stride && lea_tag && store_tag ? disp : 0;
+}
+
+// The dedicated server's own function: it reads 6 arguments, so the port data doesn't call it the client's (the ring
+// sits 8 bytes lower there, read from its code like on the client).
+uintptr_t server_fall()
+{
+    return game_live_server_native(0x6afb8253, 0x14046a0b0);
+}
+
+bool install()
+{
+    g_fix_tags = GetPrivateProfileIntW(L"fixes", L"fallen_trees", 1, settings_ini()) != 0;
+    const bool spin = GetPrivateProfileIntW(L"fixes", L"fallen_tree_spin", 1, settings_ini()) != 0;
+    g_log_falls = GetPrivateProfileIntW(L"fixes", L"fallen_tree_log", 0, settings_ini()) != 0;
+    const bool launch = dedicated_server() && GetPrivateProfileIntW(L"fixes", L"fallen_tree_launch", 0, settings_ini()) != 0;
+    const UINT launch_ms = GetPrivateProfileIntW(L"fixes", L"fallen_tree_launch_ms", 4000, settings_ini());
+    g_launch_ms = launch_ms < 500 ? 500 : launch_ms > 30000 ? 30000 : launch_ms;
+    // 0 (default): on a dedicated server, vehicles don't move fallen trunks, as on every vanilla client.
+    const bool vehicle_filter =
+        dedicated_server() && GetPrivateProfileIntW(L"fixes", L"fallen_tree_vehicles", 0, settings_ini()) == 0;
+    if (!g_fix_tags && !spin && !g_log_falls && !launch && !vehicle_filter) {
+        swlog("fallen trees: off in settings.ini");
+        return true;
+    }
+    const bool server = dedicated_server();
+    auto* f = reinterpret_cast<const uint8_t*>(server ? server_fall() : game_live(kTreeFall));
+    if (!f) {
+        if (server) game_code_missing("the tree manager's fall function (fallen trees)");
+        return false;
+    }
+    // Scanned to the end of the function's unwind entry (the ring's reads are all in its first fragment).
+    DWORD64 image = 0;
+    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(f), &image, nullptr);
+    size_t off = 0;
+    if (rf && image + rf->BeginAddress == reinterpret_cast<DWORD64>(f) && rf->EndAddress > rf->BeginAddress) {
+        __try {
+            off = ring_count_offset(f, rf->EndAddress - rf->BeginAddress);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            off = 0;
+        }
+    }
+    if (!off) {
+        game_code_missing("the fallen-tree ring in the tree manager's fall function (fallen trees)");
+        return false;
+    }
+    g_count = off;
+    void* detour = reinterpret_cast<void*>(&fall_detour);
+    if (server ? !hook_address(reinterpret_cast<uintptr_t>(f), detour, reinterpret_cast<void**>(&g_orig))
+               : !hook_game(kTreeFall, detour, reinterpret_cast<void**>(&g_orig)))
+        return false;
+    if (g_fix_tags)
+        swlog("fallen trees: trunks' contact tags follow their records when the ring moves (count at manager +0x%zx)",
+              off);
+    // Spin answers: the event constructor has one caller (the host's request handler), 3 register arguments, and no
+    // caller keeps a volatile register across it (check_hook_args / check_hook_preserved on client and server).
+    if (spin) {
+        if (hook_game(kSpinReply, reinterpret_cast<void*>(&spin_reply_detour), reinterpret_cast<void**>(&g_spin_orig)))
+            swlog("fallen trees: the host answers trunk spin requests with the trunk's live angular velocity");
+        else
+            swlog("fallen trees: the trunk spin answer isn't hookable here; clients get the stock (zero) spin");
+    }
+    if (vehicle_filter) {
+        g_bp_vtable = native_find_vtable("btDbvtBroadphase");
+        g_cache_vtable = native_find_vtable("btHashedOverlappingPairCache");
+        if (!g_bp_vtable || !g_cache_vtable) game_code_missing("the Bullet pair cache (fallen trees: vehicle filter)");
+    }
+    const bool filter_ready = vehicle_filter && g_bp_vtable && g_cache_vtable;
+    if (launch || filter_ready) {
+        if (hook_bullet(kIntegrate, "btDiscreteDynamicsWorld", 35, reinterpret_cast<void*>(&integrate_launch_detour),
+                        reinterpret_cast<void**>(&g_integrate_orig))) {
+            g_launch = launch;
+            g_vehicle_filter = filter_ready;
+            if (launch)
+                swlog("fallen trees: a fallen trunk's first %llu ms are capped at %.1f m/s across, %.1f m/s up, %.1f rad/s "
+                      "(it falls where it stood, as on the clients)",
+                      static_cast<unsigned long long>(g_launch_ms), kLaunchHorizontal, kLaunchUp, kLaunchSpin);
+            if (filter_ready) swlog("fallen trees: vehicle filter ready (applied to the world's pair cache at its next step)");
+        } else {
+            swlog("fallen trees: integrateTransforms isn't hookable here; trunks aren't launch-limited and vehicles still move them");
+        }
+    }
+    return true;
+}
+
+HookRegistrar reg{{"fallen trees", /*needs_known_build=*/true, &install}};
+
+} // namespace

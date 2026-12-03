@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -135,6 +136,12 @@ void run_searches(int slot)
 void run_searches_job(int slot, void*) { run_searches(slot); }
 
 using CollideTT_t = void(__fastcall*)(void* tree, const void* root, const void* leaf, void** collider);
+// The functions found on a dedicated server (bullet_rtti.h); a game client uses the port data, as before.
+bool g_server = false;
+CollideTT_t g_srv_collide = nullptr;
+uintptr_t g_srv_set_aabb = 0, g_srv_single = 0;
+BulletProfileScope g_srv_scope{};
+CollideTT_t collide_tt() { return g_server ? g_srv_collide : game_ptr<CollideTT_t>(kCollideTT); }
 std::vector<Found> g_check;
 void* __fastcall record_pair(void*, void* a, void* b)
 {
@@ -149,7 +156,7 @@ alignas(16) uint8_t g_fake_bp[0x100];
 
 bool verify(uint8_t* bp)
 {
-    auto collide = game_ptr<CollideTT_t>(kCollideTT);
+    auto collide = collide_tt();
     *reinterpret_cast<void**>(g_fake_bp + kBpPairCache) = &g_fake_cache;
     void* collider = g_fake_bp;
     size_t n = std::min<size_t>(g_moved.size(), 16);
@@ -258,7 +265,8 @@ void boxes_job(int, void*)
 
 void update_aabbs_parallel(uint8_t* world)
 {
-    game_ptr<ProfStart_t>(kProfStart)(reinterpret_cast<const char*>(game_ptr(kUpdateAabbsName)));
+    if (g_server) reinterpret_cast<ProfStart_t>(*g_srv_scope.enter)(g_srv_scope.name);
+    else game_ptr<ProfStart_t>(kProfStart)(reinterpret_cast<const char*>(game_ptr(kUpdateAabbsName)));
     uint64_t t0 = __rdtsc();
     int count = *reinterpret_cast<const int*>(world + kWorldObjCount);
     auto objs = *reinterpret_cast<uint8_t* const* const*>(world + kWorldObjs);
@@ -293,7 +301,7 @@ void update_aabbs_parallel(uint8_t* world)
     auto bp = *reinterpret_cast<uint8_t**>(world + kWorldBroadphase);
     auto set = reinterpret_cast<SetAabb_t>((*reinterpret_cast<void* const* const*>(bp))[3]);
     void* dispatcher = *reinterpret_cast<void**>(world + kWorldDispatcher);
-    auto single = game_ptr<SingleAabb_t>(kSingleAabb);
+    auto single = g_server ? reinterpret_cast<SingleAabb_t>(g_srv_single) : game_ptr<SingleAabb_t>(kSingleAabb);
     constexpr size_t kAhead = 8;
     size_t nb = g_boxes.size();
     for (size_t k = 0; k < nb && k < kAhead; k++) {
@@ -314,7 +322,8 @@ void update_aabbs_parallel(uint8_t* world)
         set(bp, *reinterpret_cast<void**>(b.obj + kObjProxy), b.mn, b.mx, dispatcher);
     }
     uint64_t t2 = __rdtsc();
-    game_ptr<ProfStop_t>(kProfStop)();
+    if (g_server) reinterpret_cast<ProfStop_t>(*g_srv_scope.leave)();
+    else game_ptr<ProfStop_t>(kProfStop)();
     g_aabb_steps++;
     g_aabb_objs += g_boxes.size();
     g_cyc_boxes += t1 - t0, g_cyc_apply += t2 - t1;
@@ -338,7 +347,7 @@ bool is_dbvt(uint8_t* bp)
 {
     __try {
         auto vtable = *reinterpret_cast<uintptr_t* const*>(bp);
-        return vtable && vtable[3] == reinterpret_cast<uintptr_t>(game_ptr(kSetAabb));
+        return vtable && vtable[3] == (g_server ? g_srv_set_aabb : reinterpret_cast<uintptr_t>(game_ptr(kSetAabb)));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -381,7 +390,7 @@ void __fastcall update_aabbs_detour(void* world_v)
         for (uint8_t* proxy : g_moved) {
             auto leaf = *reinterpret_cast<const void* const*>(proxy + kProxyLeaf);
             void* real = bp;
-            auto collide = game_ptr<CollideTT_t>(kCollideTT);
+            auto collide = collide_tt();
             collide(bp + kBpSet1, *reinterpret_cast<void* const*>(bp + kBpSet1), leaf, &real);
             collide(bp + kBpSet0, *reinterpret_cast<void* const*>(bp + kBpSet0), leaf, &real);
         }
@@ -428,8 +437,19 @@ bool install()
         swlog("broadphase mt: off in settings.ini");
         return true;
     }
-    if (!hook_game(kSetAabb, reinterpret_cast<void*>(&set_aabb_detour), reinterpret_cast<void**>(&o_set_aabb)) ||
-        !hook_game(kUpdateAabbs, reinterpret_cast<void*>(&update_aabbs_detour), reinterpret_cast<void**>(&o_update_aabbs)))
+    g_server = dedicated_server();
+    if (g_server) { // everything found before the first hook
+        if (!bullet_all_found({{kSetAabb, "btDbvtBroadphase", 3}, {kUpdateAabbs, "btCollisionWorld", 1}})) return false;
+        g_srv_set_aabb = bullet_rtti::slot_of("btDbvtBroadphase", 3);
+        g_srv_collide = reinterpret_cast<CollideTT_t>(bullet_collide_tt());
+        g_srv_single = bullet_update_single_aabb();
+        if (!g_srv_collide || !g_srv_single || !bullet_profile_scope_of(bullet_rtti::slot_of("btCollisionWorld", 1), &g_srv_scope)) {
+            game_code_missing("the broadphase's collideTTpersistentStack / updateSingleAabb / updateAabbs profile scope (bullet_rtti.h)");
+            return false;
+        }
+    }
+    if (!hook_bullet(kSetAabb, "btDbvtBroadphase", 3, reinterpret_cast<void*>(&set_aabb_detour), reinterpret_cast<void**>(&o_set_aabb)) ||
+        !hook_bullet(kUpdateAabbs, "btCollisionWorld", 1, reinterpret_cast<void*>(&update_aabbs_detour), reinterpret_cast<void**>(&o_update_aabbs)))
         return false;
     swlog("broadphase mt: pair searches of moved objects on %d threads (\"broadphase mt 5s\" lines)", g_threads);
     return true;

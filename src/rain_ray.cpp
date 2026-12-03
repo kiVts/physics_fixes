@@ -13,7 +13,8 @@
 namespace {
 
 constexpr uintptr_t kCallSite = 0x140742fcc, kRayTest = 0x1401a4160;
-constexpr size_t kCharPos = 0x68, kSheltered = 0x24d3;
+constexpr size_t kSheltered = 0x24d3;
+size_t g_sheltered = kSheltered; // from the code after the call (sheltered_offset)
 
 using Ray_t = uint64_t(__fastcall*)(void* world, double* ray, void* result, void** hit, int mask, int group);
 Ray_t g_ray = nullptr;
@@ -47,7 +48,7 @@ uint64_t __fastcall rain_ray(void* world, double* ray, void* result, void** hit,
     uint64_t r;
     if (fresh) {
         *hit = nullptr;
-        r = ch[kSheltered];
+        r = ch[g_sheltered];
     } else {
         double len = std::sqrt((ray[0] - to[0]) * (ray[0] - to[0]) + (ray[1] - to[1]) * (ray[1] - to[1]) + (ray[2] - to[2]) * (ray[2] - to[2]));
         if (len > g_max_ray) {
@@ -88,6 +89,19 @@ uint8_t* alloc_near(uintptr_t base, size_t size)
     return nullptr;
 }
 
+// The character offset the game stores the call's answer at: "mov byte [rsi+X], 0" and "mov [rsi+X], al" (once each)
+// in the 0x40 bytes after the call, the same X. 0 if the code isn't that.
+size_t sheltered_offset(const uint8_t* after)
+{
+    uint32_t zero = 0, al = 0;
+    int nz = 0, na = 0;
+    for (const uint8_t* q = after; q < after + 0x40; q++) {
+        if (q[0] == 0xC6 && q[1] == 0x86 && q[6] == 0) memcpy(&zero, q + 2, 4), nz++;
+        if (q[0] == 0x88 && q[1] == 0x86) memcpy(&al, q + 2, 4), na++;
+    }
+    return nz == 1 && na == 1 && zero == al && al >= 0x1000 && al < 0x4000 ? al : 0;
+}
+
 bool install()
 {
     const wchar_t* ini = settings_ini();
@@ -102,12 +116,19 @@ bool install()
     if (g_max_ray <= 0) g_max_ray = 1e9;
 
     auto site = reinterpret_cast<uint8_t*>(game_ptr(kCallSite));
+    if (!site || !game_ptr(kRayTest)) return false; // not in this build's port data (a dedicated server)
     int32_t rel;
     memcpy(&rel, site + 1, 4);
     if (site[0] != 0xE8 || reinterpret_cast<uintptr_t>(site + 5 + rel) != reinterpret_cast<uintptr_t>(game_ptr(kRayTest))) {
         swlog("rain shelter: call site 0x%llx is not the expected call; off", static_cast<unsigned long long>(kCallSite));
         return true;
     }
+    g_sheltered = sheltered_offset(site + 5);
+    if (!g_sheltered) {
+        swlog("rain shelter: the code after the call doesn't store the answer as expected; off");
+        return true;
+    }
+    if (g_sheltered != kSheltered) swlog("rain shelter: the answer is stored at character +0x%zx on this build", g_sheltered);
     uint8_t* stub = alloc_near(reinterpret_cast<uintptr_t>(site), 4096);
     if (!stub) {
         swlog("rain shelter: no memory within 2 GB of the game; off");

@@ -5,6 +5,7 @@
 #include "stability_policy.h"
 #include "world_lock.h"
 
+#include "bullet_rtti.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
@@ -152,12 +153,28 @@ bool install()
     const bool requested = GetPrivateProfileIntW(L"parallel", L"early_launch", 0, settings_ini()) == 1;
     if (!requested) return true;
     g_on = false; // publish only after every hook and all hooks succeed
-    const bool ok =
-              hook_game(kRayTest, reinterpret_cast<void*>(&ray_detour), reinterpret_cast<void**>(&g_ray)) &&
-              hook_game(kCollide, reinterpret_cast<void*>(&collide_detour), reinterpret_cast<void**>(&g_collide)) &&
-              hook_game(kSetAabb, reinterpret_cast<void*>(&set_aabb_detour), reinterpret_cast<void**>(&g_set_aabb)) &&
-              hook_game(kIntegrateBodies, reinterpret_cast<void*>(&integrate_detour), reinterpret_cast<void**>(&g_integrate)) &&
-              hook_game(kContactCallback, reinterpret_cast<void*>(&callback_detour), reinterpret_cast<void**>(&g_callback));
+    bool ok;
+    if (dedicated_server()) { // everything found before the first hook
+        BulletStepFns fns{};
+        const uintptr_t collide = bullet_dbvt_collide();
+        if (!bullet_all_found({{kRayTest, "btSoftRigidDynamicsWorld", 7}, {kSetAabb, "btDbvtBroadphase", 3}})) return false;
+        if (!collide || !bullet_step_functions(&fns)) {
+            game_code_missing("the broadphase collide / integrateTransforms' body loop (bullet_rtti.h)");
+            return false;
+        }
+        if (!game_live_if_mapped(kContactCallback)) return game_live(kContactCallback) != 0; // logs and counts the miss
+        ok = hook_bullet(kRayTest, "btSoftRigidDynamicsWorld", 7, reinterpret_cast<void*>(&ray_detour), reinterpret_cast<void**>(&g_ray)) &&
+             hook_address(collide, reinterpret_cast<void*>(&collide_detour), reinterpret_cast<void**>(&g_collide)) &&
+             hook_bullet(kSetAabb, "btDbvtBroadphase", 3, reinterpret_cast<void*>(&set_aabb_detour), reinterpret_cast<void**>(&g_set_aabb)) &&
+             hook_address(fns.integrate_internal, reinterpret_cast<void*>(&integrate_detour), reinterpret_cast<void**>(&g_integrate)) &&
+             hook_game(kContactCallback, reinterpret_cast<void*>(&callback_detour), reinterpret_cast<void**>(&g_callback));
+    } else {
+        ok = hook_game(kRayTest, reinterpret_cast<void*>(&ray_detour), reinterpret_cast<void**>(&g_ray)) &&
+             hook_game(kCollide, reinterpret_cast<void*>(&collide_detour), reinterpret_cast<void**>(&g_collide)) &&
+             hook_game(kSetAabb, reinterpret_cast<void*>(&set_aabb_detour), reinterpret_cast<void**>(&g_set_aabb)) &&
+             hook_game(kIntegrateBodies, reinterpret_cast<void*>(&integrate_detour), reinterpret_cast<void**>(&g_integrate)) &&
+             hook_game(kContactCallback, reinterpret_cast<void*>(&callback_detour), reinterpret_cast<void**>(&g_callback));
+    }
     if (!ok) {
         // early_launch.cpp checks parallel_on() at its own install: without the guard it must not run
         g_on = false;

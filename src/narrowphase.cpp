@@ -1,5 +1,8 @@
 
+#include "bullet_rtti.h"
 #include "game.h"
+#include "hitbox_pairs.h"
+#include "unsolved_pairs.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
@@ -23,10 +26,13 @@ constexpr uintptr_t kNearCallback = 0x1400d84b0;
 constexpr size_t kObjOrigin = 0x70, kObjShape = 0x188, kObjFlags = 0x1a0, kObjActivation = 0x1b0,
                  kObjInternalType = 0x1f0, kObjUser = 0x1f8;
 constexpr size_t kProxyGroup = 8, kProxyMask = 0xc;
+constexpr size_t kSceneObjOwner = 0xc0; // mm_physics scene object -> owner + offset
 constexpr size_t kCompoundTree = 0x80, kDbvtLeaves = 0x14; // btCompoundShape child btDbvt*, btDbvt::m_leaves
 constexpr int kCoGhost = 4, kCfStatic = 1, kShapeCompound = 31;
 constexpr size_t kPairAlgorithm = 0x10, kAlgGetManifolds = 3, kManifoldPoints = 0x5e0;
 constexpr uintptr_t kAlignedFreeFn = 0x140cbf720; // btAlignedFree function pointer (variable)
+using AlignedFree_t = void(__cdecl*)(void*);
+AlignedFree_t const* g_aligned_free = nullptr; // that variable (install)
 
 struct ManifoldArray {
     uint8_t allocator;
@@ -53,7 +59,7 @@ int count_contacts_raw(const void* pair)
         total = -1;
     }
     if (arr.owns && arr.data) { // grew past our buffer: the game allocated it, the game frees it
-        auto free_fn = *game_ptr<void(__cdecl**)(void*)>(kAlignedFreeFn);
+        auto free_fn = g_aligned_free ? *g_aligned_free : nullptr;
         if (free_fn) free_fn(arr.data);
     }
     return total;
@@ -61,6 +67,7 @@ int count_contacts_raw(const void* pair)
 
 constexpr uintptr_t kClearManifold = 0x1400d8140;
 using ClearManifold_t = void(__fastcall*)(void* dispatcher, void* manifold);
+ClearManifold_t g_clear_manifold = nullptr;
 bool clear_contacts(const void* pair, void* dispatcher)
 {
     void* buf[64];
@@ -73,13 +80,13 @@ bool clear_contacts(const void* pair, void* dispatcher)
         fn(alg, &arr);
         for (int i = 0; i < arr.size; i++) {
             if (!arr.data[i] || *reinterpret_cast<const int*>(static_cast<const uint8_t*>(arr.data[i]) + kManifoldPoints) == 0) continue;
-            game_ptr<ClearManifold_t>(kClearManifold)(dispatcher, arr.data[i]);
+            g_clear_manifold(dispatcher, arr.data[i]);
             any = true;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     if (arr.owns && arr.data) {
-        auto free_fn = *game_ptr<void(__cdecl**)(void*)>(kAlignedFreeFn);
+        auto free_fn = g_aligned_free ? *g_aligned_free : nullptr;
         if (free_fn) free_fn(arr.data);
     }
     return any;
@@ -87,18 +94,77 @@ bool clear_contacts(const void* pair, void* dispatcher)
 
 using Near_t = void(__fastcall*)(void* pair, void* dispatcher, const void* info);
 Near_t g_orig = nullptr;
+bool g_swap_near = false;                                       // dedicated server: m_nearCallback set at each step
+constexpr size_t kWorldDispatcher = 0x28, kDispatcherNear = 0x30; // btCollisionWorld::m_dispatcher1, m_nearCallback
 
 bool g_measure = true;
 int g_skip_ghosts = 0;      // 0 off, 1 every ghost (breaks characters), 2 only the big 1.26 m sensor ghosts
 bool g_skip_seated = false; // ghosts of seated characters
 bool g_puppets = false;     // [puppets] cull: client puppet characters (puppet_cull.cpp)
+bool g_skip_self_hitbox = true; // two bone hitboxes of one character (hitbox_pairs.h)
+std::atomic<uint64_t> g_self_hitbox_skips{0};
+
+uintptr_t ghost_owner_pointer(const uint8_t* obj)
+{
+    __try {
+        const uint8_t* scene = *reinterpret_cast<const uint8_t* const*>(obj + kObjUser);
+        return scene ? *reinterpret_cast<const uintptr_t*>(scene + kSceneObjOwner) : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+bool self_hitbox_pair(const uint8_t* a, const uint8_t* pa, const uint8_t* b, const uint8_t* pb)
+{
+    hitbox_pairs::Side sa{*reinterpret_cast<const int*>(a + kObjInternalType), *reinterpret_cast<const int*>(pa + kProxyGroup), 0};
+    hitbox_pairs::Side sb{*reinterpret_cast<const int*>(b + kObjInternalType), *reinterpret_cast<const int*>(pb + kProxyGroup), 0};
+    if (!hitbox_pairs::is_hitbox(sa) || !hitbox_pairs::is_hitbox(sb)) return false;
+    sa.owner = ghost_owner_pointer(a);
+    sb.owner = ghost_owner_pointer(b);
+    return hitbox_pairs::same_character(sa, sb);
+}
+
+bool g_skip_unsolved = true; // no-response character bodies vs vehicles / terrain (unsolved_pairs.h)
+std::atomic<uint64_t> g_unsolved_skips{0};
+
+// First int of the scene object's back pointer, or -1 without one.
+int owner_kind_raw(const uint8_t* obj)
+{
+    __try {
+        const uint8_t* scene = *reinterpret_cast<const uint8_t* const*>(obj + kObjUser);
+        if (!scene) return unsolved_pairs::kOwnerNone;
+        const uint8_t* back = *reinterpret_cast<const uint8_t* const*>(scene + kSceneObjOwner);
+        return back ? *reinterpret_cast<const int*>(back) : unsolved_pairs::kOwnerNone;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -2; // unreadable: matches nothing
+    }
+}
+
+bool unsolved_pair(const uint8_t* a, const uint8_t* pa, const uint8_t* b, const uint8_t* pb)
+{
+    using unsolved_pairs::Side;
+    Side sa{*reinterpret_cast<const int*>(a + kObjInternalType), *reinterpret_cast<const int*>(a + kObjFlags),
+            *reinterpret_cast<const int*>(pa + kProxyGroup), 0};
+    Side sb{*reinterpret_cast<const int*>(b + kObjInternalType), *reinterpret_cast<const int*>(b + kObjFlags),
+            *reinterpret_cast<const int*>(pb + kProxyGroup), 0};
+    // cheap filter before reading owners: one side must look like a no-response character body
+    auto candidate = [](const Side& x) {
+        return x.internal_type == unsolved_pairs::kRigidBody && x.group == unsolved_pairs::kCharacterBodyGroup &&
+               (x.flags & unsolved_pairs::kCfNoContactResponse);
+    };
+    if (!candidate(sa) && !candidate(sb)) return false;
+    sa.owner_kind = owner_kind_raw(a);
+    sb.owner_kind = owner_kind_raw(b);
+    return unsolved_pairs::skip(sa, sb);
+}
 
 // Object kinds in the log:
 //   D dynamic body, S static, O other
 //   J dynamic vehicle body paired with another body of the same vehicle (joined by constraints)
 //   B  a character's big r 1.26 m sensor ghost (filter group 0x1220; seated or not isn't known)
 //   G / g  a character's small sensor ghosts (group 0x220), walking / seated
-//   X  a ghost that belongs to no character (e.g. the 740 group 0x820 ones)
+//   H  a character's bone hitbox ghost (group 0x820, hitbox_pairs.h)
+//   X  any other ghost that belongs to no character
 constexpr int kBigGhostGroupBit = 0x1000;
 
 uint8_t kind_of(const uint8_t* obj, const uint8_t* proxy)
@@ -107,7 +173,9 @@ uint8_t kind_of(const uint8_t* obj, const uint8_t* proxy)
     if (type == kCoGhost) {
         // The big sensor is known by its filter group alone (its scene object isn't in the character's
         // ghost slots, so its owner can't be resolved); the small ones by their owner.
-        if (*reinterpret_cast<const int*>(proxy + kProxyGroup) & kBigGhostGroupBit) return 'B';
+        int group = *reinterpret_cast<const int*>(proxy + kProxyGroup);
+        if (group & kBigGhostGroupBit) return 'B';
+        if (group == hitbox_pairs::kHitboxGroup) return 'H';
         GhostOwner owner = ghost_owner(obj);
         if (owner == kGhostNotCharacter) return 'X';
         return owner == kGhostCharacterSeated ? 'g' : 'G';
@@ -431,9 +499,11 @@ void maybe_log()
     double secs = (now - g_window_start) / 1000.0;
     double cyc_per_ms = double(tsc - g_window_tsc) / (secs * 1000.0);
     std::sort(std::begin(g_classes), std::end(g_classes), [](const Class& x, const Class& y) { return x.cycles > y.cycles; });
-    swlog("narrowphase 5s: %.1f ms/s in near callback (dry %.0f%%), %.0f pairs/s, %llu ghost pairs skipped, %llu calls on other threads",
+    swlog("narrowphase 5s: %.1f ms/s in near callback (dry %.0f%%), %.0f pairs/s, %llu ghost pairs skipped, %.0f same-character "
+          "hitbox pairs/s skipped, %.0f unsolved character pairs/s skipped, %llu calls on other threads",
           g_total_cycles / cyc_per_ms / secs, 100.0 * g_total_dry / std::max<uint64_t>(1, g_total_cycles), g_total_pairs / secs,
-          static_cast<unsigned long long>(g_skipped), static_cast<unsigned long long>(g_other_thread));
+          static_cast<unsigned long long>(g_skipped), g_self_hitbox_skips.exchange(0) / secs, g_unsolved_skips.exchange(0) / secs,
+          static_cast<unsigned long long>(g_other_thread));
     for (int i = 0; i < 10 && g_classes[i].key; i++) {
         char name[40];
         describe(g_classes[i].key, name, sizeof name);
@@ -511,6 +581,20 @@ void __fastcall near_detour(void* pair, void* dispatcher, const void* info)
                 (g_skip_ghosts == 2 && (big(ka) || big(kb))) ||
                 (g_skip_seated && (ka == 'g' || kb == 'g' || ka == 'b' || kb == 'b'));
     bool parallel = mt_dispatch_active(); // tables are single-threaded: parallel pairs go through per-thread buffers
+    if (!skip && g_skip_self_hitbox && ka == 'H' && kb == 'H' && self_hitbox_pair(a, pa, b, pb)) {
+        // Two hitboxes of one character: the collision the game meant to exclude (hitbox_pairs.h). Nothing reads it;
+        // a pair that ran before is emptied once its algorithm exists, as the other skips do.
+        clear_contacts(pair, dispatcher);
+        g_self_hitbox_skips.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (!skip && g_skip_unsolved && unsolved_pair(a, pa, b, pb)) {
+        // A character body without contact response against a vehicle or terrain (unsolved_pairs.h): nothing solves or
+        // reads it. Points left from before the flags changed are emptied so no impulse is read again.
+        clear_contacts(pair, dispatcher);
+        g_unsolved_skips.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if (!skip && g_puppets && puppet_skip_pair(a, b)) {
         // A client's puppet character (puppet_cull.cpp): drop what the pair touched before, then never run it.
         if (clear_contacts(pair, dispatcher)) puppet_note_cleared();
@@ -587,17 +671,52 @@ bool install()
     if (g_skip_ghosts < 0 || g_skip_ghosts > 2) g_skip_ghosts = 0;
     g_skip_seated = GetPrivateProfileIntW(L"narrowphase", L"skip_seated_ghosts", 1, settings_ini()) != 0;
     g_puppets = GetPrivateProfileIntW(L"puppets", L"cull", 1, settings_ini()) != 0;
-    if (!g_measure && !g_skip_ghosts && !g_skip_seated && !g_puppets) {
+    g_skip_self_hitbox = GetPrivateProfileIntW(L"narrowphase", L"skip_self_hitbox", 1, settings_ini()) != 0;
+    g_skip_unsolved = GetPrivateProfileIntW(L"narrowphase", L"skip_unsolved_character_pairs", 1, settings_ini()) != 0;
+    if (!g_measure && !g_skip_ghosts && !g_skip_seated && !g_puppets && !g_skip_self_hitbox && !g_skip_unsolved) {
         swlog("narrowphase: off in settings.ini");
         return true;
     }
-    if (!hook_game(kNearCallback, reinterpret_cast<void*>(&near_detour), reinterpret_cast<void**>(&g_orig))) return false;
+    if (dedicated_server()) {
+        g_clear_manifold = reinterpret_cast<ClearManifold_t>(bullet_virtual(kClearManifold, "btCollisionDispatcher", 4));
+        g_aligned_free = reinterpret_cast<AlignedFree_t const*>(bullet_aligned_free_var());
+        if (!g_clear_manifold || !g_aligned_free) {
+            if (!g_aligned_free) {
+                swlog("narrowphase: Bullet's aligned-free variable wasn't found in freeCollisionAlgorithm");
+                game_live(kAlignedFreeFn); // counts the miss: "not ported" on a server
+            }
+            return false;
+        }
+        g_swap_near = true;
+    } else {
+        g_clear_manifold = game_ptr<ClearManifold_t>(kClearManifold);
+        g_aligned_free = game_ptr<AlignedFree_t const*>(kAlignedFreeFn);
+        if (!g_clear_manifold || !g_aligned_free) return false;
+        if (!hook_game(kNearCallback, reinterpret_cast<void*>(&near_detour), reinterpret_cast<void**>(&g_orig))) return false;
+    }
     if (g_measure) mt_set_after_parallel(&after_parallel);
-    swlog("narrowphase: measure=%d skip_ghost_pairs=%d skip_seated_ghosts=%d puppet_cull=%d", g_measure, g_skip_ghosts, g_skip_seated,
-          g_puppets);
+    swlog("narrowphase: measure=%d skip_ghost_pairs=%d skip_seated_ghosts=%d puppet_cull=%d skip_self_hitbox=%d "
+          "skip_unsolved_character_pairs=%d", g_measure, g_skip_ghosts, g_skip_seated, g_puppets, g_skip_self_hitbox, g_skip_unsolved);
     return true;
 }
 
 HookRegistrar reg{{"narrowphase", /*needs_known_build=*/true, &install}};
 
 } // namespace
+
+void narrowphase_step_begin(void* world)
+{
+    if (!g_swap_near || !world) return;
+    __try {
+        auto* dispatcher = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(world) + kWorldDispatcher);
+        if (!dispatcher) return;
+        auto* slot = reinterpret_cast<Near_t*>(dispatcher + kDispatcherNear);
+        const Near_t current = *slot;
+        if (current == &near_detour || !current) return;
+        if (g_orig && current != g_orig)
+            swlog("narrowphase: this world's near callback is %p (was %p)", reinterpret_cast<void*>(current), reinterpret_cast<void*>(g_orig));
+        if (current != g_orig) g_orig = current;
+        *slot = &near_detour;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}

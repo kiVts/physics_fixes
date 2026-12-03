@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
@@ -189,8 +190,21 @@ bool install()
     }
     void* start = profile ? reinterpret_cast<void*>(&start_detour) : reinterpret_cast<void*>(&empty_start);
     void* stop = profile ? reinterpret_cast<void*>(&stop_detour) : reinterpret_cast<void*>(&empty_stop);
-    if (!hook_game(kStartProfile, start, reinterpret_cast<void**>(&g_start))) return false;
-    if (!hook_game(kStopProfile, stop, reinterpret_cast<void**>(&g_stop))) return false;
+    if (dedicated_server()) {
+        BulletProfileScope zone{};
+        if (!bullet_profile_zone_vars(&zone)) {
+            game_code_missing("Bullet's profile zone pointers (solveConstraints' CProfileSample, bullet_rtti.h)");
+            return false;
+        }
+        g_start = reinterpret_cast<Start_t>(*zone.enter);
+        g_stop = reinterpret_cast<Stop_t>(*zone.leave);
+        // .data, writable: plain pointer stores, as btSetCustomEnterProfileZoneFunc does
+        InterlockedExchangePointer(reinterpret_cast<void**>(zone.leave), stop);
+        InterlockedExchangePointer(reinterpret_cast<void**>(zone.enter), start);
+    } else {
+        if (!hook_game(kStartProfile, start, reinterpret_cast<void**>(&g_start))) return false;
+        if (!hook_game(kStopProfile, stop, reinterpret_cast<void**>(&g_stop))) return false;
+    }
     if (profile) {
         if (HANDLE h = CreateThread(nullptr, 0, logger_thread, nullptr, 0, nullptr)) CloseHandle(h);
         swlog("bullet profiler: replaced by scope timing (\"bullet 5s\" lines every 5 s)");

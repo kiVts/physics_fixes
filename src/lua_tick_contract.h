@@ -32,6 +32,30 @@ inline constexpr Build builds[] = {
         {0xb5580, 54, 0xcb676831ae056fabull},
         {0xb53f0, 388, 0x636e08bbf274b750ull},
         {0x1e6070, 696, 0x03cf3950b5fc15f9ull}}},
+    {0x6afb8253, 0x29c9e0, 0xfe, 0x93c010, {
+        {0x29c9e0, 481, 0xd9e7dd5d8d4d9958ull},
+        {0xcf850, 103, 0x66c8736cd6f88855ull},
+        {0x8cdc0, 153, 0xd33c228245fc39e7ull},
+        {0xaa2e0, 197, 0xee356b8f996f7eeeull},
+        {0xaa220, 54, 0xcb676831ae056fabull},
+        {0xaa090, 388, 0x079b79545dfcc051ull},
+        {0x11f860, 696, 0x05078aa9c723b699ull}}},
+    {0x6b0b0b98, 0x38ba70, 0xfe, 0xb62ff4, {
+        {0x38ba70, 481, 0x54061793597ca6e8ull},
+        {0x17ca10, 103, 0xa684635cb1150223ull},
+        {0x98120, 153, 0xd33c228245fc39e7ull},
+        {0xb5640, 197, 0xee356b8f996f7eeeull},
+        {0xb5580, 54, 0xcb676831ae056fabull},
+        {0xb53f0, 388, 0x636e08bbf274b750ull},
+        {0x1e6070, 696, 0x03cf3950b5fc15f9ull}}},
+    {0x6b0b0094, 0x29d5d0, 0xfe, 0x93cc30, {
+        {0x29d5d0, 481, 0x8bb60cc8e04baf5bull},
+        {0xcf850, 103, 0x828478e2f5b671eeull},
+        {0x8cdc0, 153, 0xeb4fca0229a49c07ull},
+        {0xaa2e0, 197, 0xee356b8f996f7eeeull},
+        {0xaa220, 54, 0xcb676831ae056fabull},
+        {0xaa090, 388, 0x3f895bd24cf0c238ull},
+        {0x11f880, 696, 0x7cfcc838be06b64full}}},
     // new build rows go above this line
 };
 inline uint64_t hash(const uint8_t* bytes, size_t size) {

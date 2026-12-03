@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -123,7 +124,16 @@ DWORD WINAPI log_loop(void*)
 bool install()
 {
     if (!GetPrivateProfileIntW(L"bullet", L"hull_count", 0, settings_ini())) return true;
-    if (!hook_game(kHullSupport, reinterpret_cast<void*>(&detour), reinterpret_cast<void**>(&g_orig))) return false;
+    if (dedicated_server()) {
+        const uintptr_t support = bullet_convex_hull_support();
+        if (!support) {
+            game_code_missing("convexHullSupport (GJK's support-vertex calls, bullet_rtti.h)");
+            return false;
+        }
+        if (!hook_address(support, reinterpret_cast<void*>(&detour), reinterpret_cast<void**>(&g_orig))) return false;
+    } else if (!hook_game(kHullSupport, reinterpret_cast<void*>(&detour), reinterpret_cast<void**>(&g_orig))) {
+        return false;
+    }
     CloseHandle(CreateThread(nullptr, 0, log_loop, nullptr, 0, nullptr));
     swlog("hull support counter: on (\"hull support 5s\" lines)");
     return true;
