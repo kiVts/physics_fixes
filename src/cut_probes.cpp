@@ -1,6 +1,6 @@
 
 #include "call_stub.h"
-#include "code_ranges.h"
+#include "code_range_list.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -40,19 +40,26 @@ const Probe kProbes[] = {
     {0x1406ca300, "FUN_1406ca300", "render: second view (monitors)", kSecondView},
     // A: contact callback (physics thread, host)
     {0x1405ed160, "FUN_1405ed160", "A contact callback", kContact},
+    {0x1405ee9c0, "FUN_1405ee9c0", "A   collision damage, per pair", kPlain},
+    {0x1405edb10, "FUN_1405edb10", "A     damage record (> 5 m/s)", kPlain},
     // B: character containment
     {0x1405333e0, "FUN_1405333e0", "B character containment", kPlain},
     // C: zone 0x33 per-body second pass
     {0x1404baf80, "FUN_1404baf80", "C zone 0x33 pass", kPlain},
     {0x1404995b0, "FUN_1404995b0", "C   per body", kPlain},
-    {0x14049bfd0, "FUN_14049bfd0", "C     doors / water", kPlain},
+    {0x14049bfd0, "FUN_14049bfd0", "C     doors + hull breach flow", kPlain},
+    {0x14049cbc0, "FUN_14049cbc0", "C       hull breach flow", kPlain},
     {0x140499bf0, "FUN_140499bf0", "C     water", kPlain},
-    {0x1404a0c50, "FUN_1404a0c50", "C     fire", kPlain},
+    {0x1404a0c50, "FUN_1404a0c50", "C     damage overlay, per part", kPlain},
     // D: hull task setup (water rays)
     {0x14048a610, "FUN_14048a610", "D hull setup per body", kPlain},
     {0x1402f4950, "FUN_1402f4950", "D   water mesh rays", kPlain},
     // E: logic-side characters
     {0x1405ec6b0, "FUN_1405ec6b0", "E character logic pass", kPlain},
+    {0x14049e300, "FUN_14049e300", "E   body damage queue", kPlain},
+    {0x14049f2b0, "FUN_14049f2b0", "    area damage (any caller)", kPlain},
+    {0x140724150, "FUN_140724150", "      onVehicleDamaged, all scripts", kPlain},
+    {0x1405b9fc0, "FUN_1405b9fc0", "        onVehicleDamaged, per script", kPlain},
     {0x1405447f0, "FUN_1405447f0", "E   pose + ghost transforms", kPlain},
     // F: AI character update (targeting rays)
     {0x140739370, "FUN_140739370", "F AI character update", kAiChar},
@@ -62,7 +69,8 @@ constexpr int kN = sizeof kProbes / sizeof kProbes[0];
 // buckets: 0 not split, 1-4 walking by ring, 5-8 seated by ring, 9 ring unknown (no player), 10 second view
 constexpr int kBuckets = 11, kBucketUnknown = 9, kBucketSecond = 10;
 constexpr size_t kCharSpan = 0x4800; // character object size (its sub-objects the per-character calls get)
-constexpr size_t kCharSeat = 0x2100, kCharPos = 0x68;
+constexpr size_t kCharPos = 0x68;
+size_t g_char_seat = 0; // game_field("character", 0x2100); 0: buckets by ring only, never seated
 
 // --- accumulators -------------------------------------------------------------------------------------------
 struct Acc { // one per thread; written by its thread only, read (racy, 64-bit) by the logger
@@ -122,7 +130,7 @@ uint8_t char_bucket(uintptr_t ch)
 {
     __try {
         if (!ch) return 0;
-        bool seated = rd<uintptr_t>(ch, kCharSeat) != 0;
+        bool seated = g_char_seat && rd<uintptr_t>(ch, g_char_seat) != 0;
         const double* p = reinterpret_cast<const double*>(ch + kCharPos);
         if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return kBucketUnknown;
         double pos[3] = {p[0], p[1], p[2]};
@@ -234,7 +242,6 @@ RUNTIME_FUNCTION* g_pdata = nullptr;
 const char* g_names[kN];
 std::string g_name_store[kN];
 SwmlCodeRange g_range{};
-std::atomic<bool> g_published{false};
 
 // --- log --------------------------------------------------------------------------------------------------------
 std::atomic<bool> g_logging{false};
@@ -365,6 +372,7 @@ void maybe_log()
 bool install()
 {
     if (!GetPrivateProfileIntW(L"probes", L"enabled", 0, settings_ini())) return true;
+    g_char_seat = game_field("character", 0x2100);
     g_cyc_per_ms = cycles_per_ms();
     g_cb_flag = game_ptr<const uint8_t*>(0x140ceb6ff);
     g_block = static_cast<uint8_t*>(VirtualAlloc(nullptr, kBlockSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
@@ -390,7 +398,7 @@ bool install()
         swlog("probes: RtlAddFunctionTable failed (exceptions can't unwind through the stubs)");
     g_range = SwmlCodeRange{reinterpret_cast<uintptr_t>(g_block), reinterpret_cast<uintptr_t>(g_block) + pdata_at + kN * sizeof(RUNTIME_FUNCTION),
                             g_pdata, static_cast<uint32_t>(kN), g_names, "physics_fixes probes"};
-    g_published.store(true);
+    if (!publish_code_range(g_range)) swlog("probes: no room to describe the stubs to the sampler");
     int ok = 0;
     std::string failed;
     // hull_rays.cpp hooks the water rays (one hook per address): it logs their time itself
@@ -400,7 +408,9 @@ bool install()
             failed += std::string(failed.empty() ? "" : ", ") + kProbes[i].name + " (hull_rays has it)";
             continue;
         }
-        if (hook_game(kProbes[i].address, g_block + i * kStubSlot, &g_tramp[i])) ok++;
+        const uintptr_t at = game_build_matches() ? game_live_if_mapped(kProbes[i].address) : 0;
+        if (!at) failed += std::string(failed.empty() ? "" : ", ") + kProbes[i].name + " (not on this build)";
+        else if (hook_address(at, g_block + i * kStubSlot, &g_tramp[i])) ok++;
         else failed += std::string(failed.empty() ? "" : ", ") + kProbes[i].name;
     }
     swlog("probes: %d of %d functions timed (\"probes 5s\" lines, log only)%s%s", ok, kN, failed.empty() ? "" : "; FAILED: ", failed.c_str());
@@ -410,13 +420,3 @@ bool install()
 HookRegistrar reg{{"probes", /*needs_known_build=*/true, &install, HookSide::client}}; // render prep cuts
 
 } // namespace
-
-extern "C" __declspec(dllexport) const SwmlCodeRange* __cdecl swml_code_ranges(uint32_t* count)
-{
-    if (!g_published.load()) {
-        if (count) *count = 0;
-        return nullptr;
-    }
-    if (count) *count = 1;
-    return &g_range;
-}

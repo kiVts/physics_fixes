@@ -2,6 +2,7 @@
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
+#include "render_scratch_sites.h"
 #include "sdk.h"
 
 #include <windows.h>
@@ -25,6 +26,13 @@ constexpr uintptr_t kFreeSites[] = {0x1402fce49, 0x1402fd291};
 uintptr_t live(uintptr_t ghidra_address) { return game_live(ghidra_address); }
 
 using Malloc_t = void*(__cdecl*)(size_t size, size_t align);
+// 1.15.28 on: {pointer, size} buffer record and its resize helper (see the top)
+struct SizedBuffer {
+    void* ptr;
+    uint32_t size;
+};
+using Resize_t = void(__fastcall*)(SizedBuffer* buffer, uint32_t size);
+Resize_t g_resize = nullptr;
 using Free_t = void(__cdecl*)(void* p);
 Malloc_t g_malloc = nullptr;
 Free_t g_free = nullptr; // the real _aligned_free (MinHook trampoline)
@@ -51,25 +59,47 @@ bool hook_live()
     return true;
 }
 
+void* take_slot(size_t size)
+{
+    if (!hook_live()) return nullptr;
+    for (Pool& p : g_pools) {
+        if (p.size != size) continue;
+        void* slot = nullptr;
+        AcquireSRWLockExclusive(&p.lock);
+        if (!p.free_slots.empty()) {
+            slot = p.free_slots.back();
+            p.free_slots.pop_back();
+        }
+        ReleaseSRWLockExclusive(&p.lock);
+        return slot;
+    }
+    return nullptr;
+}
+
 void* __cdecl scratch_malloc(size_t size, size_t align)
 {
-    if (align <= 16 && hook_live())
-        for (Pool& p : g_pools) {
-            if (p.size != size) continue;
-            void* slot = nullptr;
-            AcquireSRWLockExclusive(&p.lock);
-            if (!p.free_slots.empty()) {
-                slot = p.free_slots.back();
-                p.free_slots.pop_back();
-            }
-            ReleaseSRWLockExclusive(&p.lock);
-            if (slot) {
-                g_from_pool++;
-                return slot;
-            }
+    if (align <= 16)
+        if (void* slot = take_slot(size)) {
+            g_from_pool++;
+            return slot;
         }
     g_heap++;
     return g_malloc(size, align);
+}
+
+// 1.15.28 on, the two sizing calls: an empty record gets a slot; anything else is the helper's (its free of a slot comes
+// back through the _aligned_free hook)
+void __fastcall scratch_resize(SizedBuffer* b, uint32_t size)
+{
+    if (b->size != size && !b->ptr && size)
+        if (void* slot = take_slot(size)) {
+            b->ptr = slot;
+            b->size = size;
+            g_from_pool++;
+            return;
+        }
+    if (b->size != size && size) g_heap++;
+    g_resize(b, size);
 }
 
 bool give_back(void* ptr)
@@ -203,16 +233,34 @@ bool install()
         return true;
     }
     if (!game_build_matches()) return false;
-    for (uintptr_t s : kMallocSites)
-        if (!site_ok(live(s), live(kAlignedMalloc))) {
-            swlog("render scratch: call site %llx isn't the expected call; off", static_cast<unsigned long long>(s));
-            return true;
+    const uintptr_t first = live(kMallocSites[0]), amalloc = live(kAlignedMalloc), afree = live(kAlignedFree);
+    if (!first || !amalloc || !afree) return false;
+    // 1.15.28 on: the first site calls the resize helper instead of _aligned_malloc
+    uintptr_t resize_sites[2] = {};
+    const uintptr_t helper = render_scratch_sites::call_target(first);
+    const bool resized = helper && helper != amalloc;
+    if (resized) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(game_base());
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(game_base() + dos->e_lfanew);
+        if (!render_scratch_sites::find(first, amalloc, afree, game_base(), game_base() + nt->OptionalHeader.SizeOfImage,
+                                        resize_sites) ||
+            !game_code_unpatched(resize_sites[0] - 10, 15) || !game_code_unpatched(resize_sites[1] - 10, 15)) {
+            game_code_missing("render scratch: the billboard buffers' resize calls (code changed)");
+            return false;
         }
-    for (uintptr_t s : kFreeSites)
-        if (!site_ok(live(s), live(kAlignedFree))) {
-            swlog("render scratch: call site %llx isn't the expected call; off", static_cast<unsigned long long>(s));
-            return true;
-        }
+        g_resize = reinterpret_cast<Resize_t>(helper);
+    } else {
+        for (uintptr_t s : kMallocSites)
+            if (!site_ok(live(s), amalloc)) {
+                swlog("render scratch: call site %llx isn't the expected call; off", static_cast<unsigned long long>(s));
+                return true;
+            }
+        for (uintptr_t s : kFreeSites)
+            if (!site_ok(live(s), afree)) {
+                swlog("render scratch: call site %llx isn't the expected call; off", static_cast<unsigned long long>(s));
+                return true;
+            }
+    }
     g_malloc = game_ptr<Malloc_t>(kAlignedMalloc);
     int slots = static_cast<int>(GetPrivateProfileIntW(L"render", L"pool_slots", 512, settings_ini()));
     if (slots < 16) slots = 16;
@@ -244,9 +292,15 @@ bool install()
     }
     uint8_t* malloc_stub = write_stub(g_stubs, reinterpret_cast<void*>(&scratch_malloc));
     uint8_t* free_stub = write_stub(g_stubs + 16, reinterpret_cast<void*>(&scratch_free));
-    FlushInstructionCache(GetCurrentProcess(), g_stubs, 32);
+    uint8_t* resize_stub = write_stub(g_stubs + 32, reinterpret_cast<void*>(&scratch_resize));
+    FlushInstructionCache(GetCurrentProcess(), g_stubs, 48);
     bool ok = with_threads_suspended([&] {
         bool all = true;
+        if (resized) {
+            // the helper's code and both calls are as found above (nothing rewrote them in between)
+            for (uintptr_t s : resize_sites) all &= render_scratch_sites::site_ok(s, helper) && patch_site(s, resize_stub);
+            return all;
+        }
         for (uintptr_t s : kMallocSites) all &= patch_site(live(s), malloc_stub);
         for (uintptr_t s : kFreeSites) all &= patch_site(live(s), free_stub);
         return all;
@@ -256,8 +310,14 @@ bool install()
         return false;
     }
     if (HANDLE h = CreateThread(nullptr, 0, logger_thread, nullptr, 0, nullptr)) CloseHandle(h);
-    swlog("render scratch: on (pool of %d x 18 KB + %d x 48 KB; 4 call sites in FUN_1402fc8f0 and _aligned_free; \"render scratch 5s\" lines)",
-          slots, slots);
+    if (resized)
+        swlog("render scratch: on (pool of %d x 18 KB + %d x 48 KB; the 2 buffer resize calls at +%llx / +%llx and _aligned_free; "
+              "\"render scratch 5s\" lines)",
+              slots, slots, static_cast<unsigned long long>(resize_sites[0] - game_base()),
+              static_cast<unsigned long long>(resize_sites[1] - game_base()));
+    else
+        swlog("render scratch: on (pool of %d x 18 KB + %d x 48 KB; 4 call sites in FUN_1402fc8f0 and _aligned_free; \"render scratch 5s\" lines)",
+              slots, slots);
     return true;
 }
 

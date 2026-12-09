@@ -1,4 +1,5 @@
 
+#include "game.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
@@ -210,6 +211,10 @@ uint64_t __fastcall volume_detour(uint8_t* mixer, uint8_t* slot)
 
 bool install()
 {
+    if (game_build() >= kGameBuild_1_15_28) {
+        swlog("sound mix: the game's new audio engine (v1.15.28) has no such mixer pass; not needed");
+        return true;
+    }
     g_on = GetPrivateProfileIntW(L"sound", L"fast_mix", 1, settings_ini()) != 0;
     g_verify_every = static_cast<int>(GetPrivateProfileIntW(L"sound", L"verify_every", 64, settings_ini()));
     if (!g_on) {

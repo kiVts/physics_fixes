@@ -21,7 +21,9 @@ namespace {
 constexpr uintptr_t kLinkRequest = 0x140547d10, kLink = 0x1403d19f0, kRelease = 0x140548050, kUnlink = 0x1403d1450,
                     kPass = 0x14054c050, kFindVehicle = 0x140549fc0;
 constexpr size_t kPartner = 0x950, kAttracting = 0x971, kCountdown = 0x97c, kInputOn = 0x1b0, kInputBool = 0x1d0, kState = 0x8;
-constexpr size_t kBodyScene = 0x718, kSceneXform = 0x18, kSceneVel = 0x98;
+constexpr size_t kSceneXform = 0x18, kSceneVel = 0x98;
+constexpr uintptr_t kBodyPass = 0x1404995b0;
+size_t g_body_scene = 0;
 
 using U = uint64_t;
 using LinkReq_t = void(__fastcall*)(U, U, int, U, int, U);
@@ -74,7 +76,7 @@ struct Pose {
 
 bool vehicle_pose(int id, Pose& out)
 {
-    if (!g_table || !g_find) return false;
+    if (!g_table || !g_find || !g_body_scene) return false;
     __try {
         const uint8_t* v = g_find(g_table, id);
         if (!v) return false;
@@ -84,7 +86,7 @@ bool vehicle_pose(int id, Pose& out)
         uint32_t cap = *reinterpret_cast<const uint32_t*>(ring + 8), first = *reinterpret_cast<const uint32_t*>(ring + 0xc);
         if (!cap) return false;
         const uint8_t* body = data[first % cap];
-        const uint8_t* so = body ? *reinterpret_cast<const uint8_t* const*>(body + kBodyScene) : nullptr;
+        const uint8_t* so = body ? *reinterpret_cast<const uint8_t* const*>(body + g_body_scene) : nullptr;
         if (!so) return false;
         const double* m = reinterpret_cast<const double*>(so + kSceneXform);
         for (int i = 0; i < 3; i++) out.pos[i] = m[12 + i];
@@ -260,6 +262,25 @@ void __fastcall pass_detour(U a1, U a2, U a3, U a4)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+// The vehicle body's scene object offset, as zone 0x33's body pass reads it first thing ("cmp qword [rcx + SCENE], 0",
+// rcx = the body): the body moves it between builds (v1.15.28 shrank it by 0x58). 0 (released vehicles aren't
+// followed) when that code isn't there.
+size_t body_scene_offset()
+{
+    const auto* p = reinterpret_cast<const uint8_t*>(game_live_if_mapped(kBodyPass));
+    if (!p) return 0;
+    __try {
+        for (int i = 0; i < 0x30; i++) {
+            if (p[i] != 0x48 || p[i + 1] != 0x83 || p[i + 2] != 0xB9 || p[i + 7] != 0) continue;
+            uint32_t v;
+            memcpy(&v, p + i + 3, 4);
+            return v >= 0x400 && v < 0x1000 && v % 8 == 0 ? v : 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return 0;
+}
+
 bool install()
 {
     if (!GetPrivateProfileIntW(L"diagnostics", L"connector_log", 1, settings_ini())) {
@@ -267,6 +288,7 @@ bool install()
         return true;
     }
     QueryPerformanceFrequency(&g_freq);
+    g_body_scene = body_scene_offset();
     g_find = game_ptr<Find_t>(kFindVehicle);
     if (!g_find) {
         swlog("connector log: vehicle lookup not found; off");
@@ -301,7 +323,7 @@ bool install()
         }
     }
     swlog("connector log: links between vehicles' connectors (hardpoints), releases with their reason, where a released "
-          "vehicle goes (\"connectors\" lines)");
+          "vehicle goes (\"connectors\" lines)%s", g_body_scene ? "" : "; released vehicles aren't followed on this build");
     return true;
 }
 

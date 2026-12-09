@@ -1,5 +1,6 @@
 
 #include "bullet_rtti.h"
+#include "game.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
@@ -73,6 +74,10 @@ template <int I> void __fastcall exec(void* ev, void* scene)
 
 bool install()
 {
+    if (game_build() >= kGameBuild_1_15_28) {
+        swlog("event guard: the game skips transform events without a Bullet object itself since v1.15.28; not needed");
+        return true;
+    }
     if (!GetPrivateProfileIntW(L"parallel", L"event_guard", 1, settings_ini())) {
         swlog("event guard: off in settings.ini");
         return true;

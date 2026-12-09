@@ -1,8 +1,4 @@
 #pragma once
-// sprintf "%f" and "%lld" without the CRT's printf machinery (fast_format.cpp). std::to_chars with chars_format::fixed
-// and precision 6 is specified to give exactly what printf("%.6f") gives in the "C" locale (C++17 [charconv.to.chars]);
-// for integers it is exactly "%lld". Values the fast path leaves alone return -1 (the caller uses the game's sprintf):
-// non-finite values and magnitudes of 1e15 and up (long digit strings; the game's buffers are sized by its own use).
 
 #include <charconv>
 #include <cmath>

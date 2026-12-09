@@ -331,7 +331,8 @@ const uint8_t* ring_find(const uint8_t* w, size_t ring, uint32_t id)
 }
 
 constexpr uintptr_t kWriteComponents = 0x1404b81f0;
-constexpr size_t kRingOff = 0x3f0, kFakeBody = 0x408;
+constexpr size_t kFakeBody = 0x408; // the stand-in body: room for the ring at any offset up to kFakeBody - 0x18
+size_t g_ring_off = 0;               // the body's component ring, read from the write loop at install
 constexpr size_t kParent = 0x20, kFirst = 0x30, kLast = 0x38, kPrev = 0x50, kNext = 0x58;
 Fn6 g_comp_orig = nullptr;
 bool g_split = true;
@@ -479,7 +480,7 @@ uint64_t __fastcall comp_detour(uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
     const Holder* h = reinterpret_cast<const Holder*>(c);
     if (!tl_split_allowed || !g_split_ok.load(std::memory_order_relaxed) || !body || !h || !h->flag || h->x != 0 || !d || !b)
         return g_comp_orig(a, b, c, d, e, f);
-    const uint8_t* ring = body + kRingOff;
+    const uint8_t* ring = body + g_ring_off;
     uint32_t cap = *reinterpret_cast<const uint32_t*>(ring + 8), first = *reinterpret_cast<const uint32_t*>(ring + 0xc),
              count = *reinterpret_cast<const uint32_t*>(ring + 0x10);
     if (count < g_split_min || !cap) return g_comp_orig(a, b, c, d, e, f);
@@ -494,9 +495,9 @@ uint64_t __fastcall comp_detour(uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         Chunk& ch = g->chunks[k];
         uint32_t len = count / n + (static_cast<uint32_t>(k) < count % n ? 1u : 0u);
         memset(ch.body, 0, sizeof ch.body);
-        memcpy(ch.body + kRingOff, ring, 0x18);
-        *reinterpret_cast<uint32_t*>(ch.body + kRingOff + 0xc) = (first + at) % cap;
-        *reinterpret_cast<uint32_t*>(ch.body + kRingOff + 0x10) = len;
+        memcpy(ch.body + g_ring_off, ring, 0x18);
+        *reinterpret_cast<uint32_t*>(ch.body + g_ring_off + 0xc) = (first + at) % cap;
+        *reinterpret_cast<uint32_t*>(ch.body + g_ring_off + 0x10) = len;
         at += len;
         memcpy(ch.ctx, reinterpret_cast<const void*>(b), sizeof ch.ctx);
         ch.version = e;
@@ -1193,6 +1194,35 @@ template <size_t N> const uint8_t* find_unique(const uint8_t* from, const uint8_
     return found;
 }
 
+size_t write_loop_ring(uintptr_t fn, uintptr_t end)
+{
+    const uint16_t read[] = {0x8B, 0x87, W, W, W, W, 0x41, 0x03, 0xC4, 0x33, 0xD2, 0xF7, 0xB7, W, W, W, W, 0x48, 0x8B, 0x87, W, W, W, W};
+    const uint16_t count[] = {0x44, 0x3B, 0xA7, W, W, W, W};
+    __try {
+        const auto* b = reinterpret_cast<const uint8_t*>(fn);
+        const auto* e = reinterpret_cast<const uint8_t*>(end);
+        uint32_t data = 0;
+        int reads = 0;
+        for (const uint8_t* p = b; p + std::size(read) <= e; p++) {
+            size_t i = 0;
+            while (i < std::size(read) && (read[i] == W || p[i] == read[i])) i++;
+            if (i < std::size(read)) continue;
+            uint32_t head, cap, d;
+            memcpy(&head, p + 2, 4), memcpy(&cap, p + 13, 4), memcpy(&d, p + 20, 4);
+            if (head != d + 0xc || cap != d + 8 || (reads && d != data)) return 0;
+            data = d;
+            reads++;
+        }
+        const uint8_t* c = find_unique(b, e, count);
+        uint32_t n = 0;
+        if (c) memcpy(&n, c + 3, 4);
+        if (!reads || !c || n != data + 0x10 || data < 0x100 || data + 0x18 > kFakeBody) return 0;
+        return data;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 bool has_spawn_printer(const uint8_t* fn, const uint8_t* end, uintptr_t xml, uintptr_t printer)
 {
     // Check the writer's compact-output path and both calls before using its formatter.
@@ -1549,9 +1579,9 @@ bool install()
         SYSTEM_INFO si;
         GetSystemInfo(&si);
         int want = std::clamp(static_cast<int>(si.dwNumberOfProcessors) / 2 - 1, 0, 7);
-        const uintptr_t fn = game_live(kWriteComponents), fn_end = fn ? fn + 0x800 : 0;
-        bool loop_ok = fn && bullet_rtti::find_bytes(fn, fn_end, "8B 87 FC 03 00 00 41 03 C4 33 D2 F7 B7 F8 03 00 00 48 8B 87 F0 03 00 00") &&
-                       bullet_rtti::find_bytes(fn, fn_end, "44 3B A7 00 04 00 00");
+        const uintptr_t fn = game_live(kWriteComponents), fn_end = fn ? bullet_rtti::function_end(fn) : 0;
+        g_ring_off = fn_end > fn ? write_loop_ring(fn, fn_end) : 0;
+        bool loop_ok = g_ring_off != 0;
         if (!loop_ok || !hook_game(kWriteComponents, reinterpret_cast<void*>(&comp_detour), reinterpret_cast<void**>(&g_comp_orig))) want = -1;
         for (int i = 0; i < want; i++) {
             HANDLE t = CreateThread(nullptr, 1 << 20, split_thread, nullptr, 0, nullptr);

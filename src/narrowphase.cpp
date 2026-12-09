@@ -240,7 +240,6 @@ const char* rtti_name_raw(const void* obj)
     }
 }
 
-// ".?AVmm_physics_body@@" -> "mm_physics_body"
 void class_name(const char* raw, char* out, size_t n)
 {
     if (!raw) {

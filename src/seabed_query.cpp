@@ -71,7 +71,6 @@ bool install_hooks(uint32_t build, Ptr base) {
 bool install() {
     if (!verify(game_build(), game_base())) {
         swlog("seabed query: unavailable, native ownership bindings differ");
-        // a build with no audited rows (a dedicated server's, until reviewed: tools/port_gates.py) or changed code
         game_code_missing("the seabed query's audited functions (seabed_query_bindings.h)");
         return false;
     }

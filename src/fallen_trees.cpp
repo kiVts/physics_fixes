@@ -27,6 +27,15 @@ using SpinReply_t = void(__fastcall*)(void*, uint32_t, const float*);
 Fall_t g_orig = nullptr;
 SpinReply_t g_spin_orig = nullptr;
 size_t g_count = 0; // manager offset of the ring's count; data / capacity / head are at -0x10 / -8 / -4
+// 1.15.28: the ring holds pointers to heap records (new 0xc8, sized delete), which never move: nothing to re-point.
+bool g_pointer_ring = false;
+
+// Record i of the ring (head-relative): in place (0xc8-byte entries) or through the pointer ring; null if the pointer is.
+uint8_t* ring_record(uint8_t* data, uint32_t cap, uint32_t head, uint32_t i)
+{
+    const size_t slot = size_t((head + i) % cap);
+    return g_pointer_ring ? *reinterpret_cast<uint8_t**>(data + slot * sizeof(void*)) : data + slot * kRecord;
+}
 bool g_fix_tags = true;
 bool g_log_falls = false;
 constexpr size_t kGroupKey = 0x50, kGroupBase = 0xb8, kRecPos = 0x68;
@@ -370,8 +379,8 @@ bool live_spin(uint8_t* m, uint32_t id, float out[3])
         const uint32_t count = *reinterpret_cast<uint32_t*>(m + g_count);
         if (!data || !cap || count > cap || count > 4 * kMaxFallen) return false;
         for (uint32_t i = 0; i < count; i++) {
-            uint8_t* rec = data + size_t((head + i) % cap) * kRecord;
-            if (*reinterpret_cast<uint32_t*>(rec + kRecId) != id) continue;
+            uint8_t* rec = ring_record(data, cap, head, i);
+            if (!rec || *reinterpret_cast<uint32_t*>(rec + kRecId) != id) continue;
             auto* obj = *reinterpret_cast<uint8_t**>(rec + kRecObject);
             if (!obj) return false;
             auto* body = *reinterpret_cast<uint8_t**>(obj + kObjBody);
@@ -419,8 +428,8 @@ const void* newest_trunk(uint8_t* m, uint32_t id)
         const uint32_t head = *reinterpret_cast<uint32_t*>(m + g_count - 4);
         const uint32_t count = *reinterpret_cast<uint32_t*>(m + g_count);
         if (!data || !cap || !count || count > cap) return nullptr;
-        uint8_t* rec = data + size_t((head + count - 1) % cap) * kRecord;
-        if (*reinterpret_cast<uint32_t*>(rec + kRecId) != id) return nullptr;
+        uint8_t* rec = ring_record(data, cap, head, count - 1);
+        if (!rec || *reinterpret_cast<uint32_t*>(rec + kRecId) != id) return nullptr;
         return *reinterpret_cast<void**>(rec + kRecObject);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
@@ -452,8 +461,8 @@ bool describe_fall(uint8_t* m, uint8_t* group, uint32_t index, uint32_t id, char
         const uint32_t head = *reinterpret_cast<uint32_t*>(m + g_count - 4);
         const uint32_t count = *reinterpret_cast<uint32_t*>(m + g_count);
         if (data && cap && count && count <= cap) {
-            uint8_t* rec = data + size_t((head + count - 1) % cap) * kRecord;
-            if (*reinterpret_cast<uint32_t*>(rec + kRecId) == id) {
+            uint8_t* rec = ring_record(data, cap, head, count - 1);
+            if (rec && *reinterpret_cast<uint32_t*>(rec + kRecId) == id) {
                 memcpy(rec_pos, rec + kRecPos, sizeof rec_pos);
                 found = true;
             }
@@ -479,7 +488,8 @@ int fix(uint8_t* m)
         const uint32_t count = *reinterpret_cast<uint32_t*>(m + g_count);
         if (!data || !cap || count > cap || count > 4 * kMaxFallen) return 0;
         for (uint32_t i = 0; i < count; i++) {
-            uint8_t* rec = data + size_t((head + i) % cap) * kRecord;
+            uint8_t* rec = ring_record(data, cap, head, i);
+            if (!rec) continue;
             auto* obj = *reinterpret_cast<uint8_t**>(rec + kRecObject);
             if (!obj) continue;
             auto*& tag = *reinterpret_cast<uint8_t**>(obj + kObjTag);
@@ -518,10 +528,10 @@ void __fastcall fall_detour(void* m, void* a2, void* a3, void* a4, void* a5, voi
     }
 }
 
-size_t ring_count_offset(const uint8_t* f, size_t n)
+size_t ring_count_offset(const uint8_t* f, size_t n, bool* pointers)
 {
     size_t disp = 0;
-    bool stride = false, lea_tag = false, store_tag = false;
+    bool stride = false, heap = false, lea_tag = false, store_tag = false;
     for (size_t i = 0; i + 6 <= n; i++) { // opcode, ModRM, disp32 (+ imm8 for the compare)
         const uint8_t op = f[i], modrm = f[i + 1];
         uint32_t d;
@@ -531,10 +541,13 @@ size_t ring_count_offset(const uint8_t* f, size_t n)
             disp = d;
         }
         if (op == 0x69 && (modrm & 0xC0) == 0xC0 && d == kRecord) stride = true;
+        if (op == 0xB9 && i + 5 <= n && memcmp(f + i + 1, "\xC8\0\0\0", 4) == 0) heap = true; // mov ecx, 0xc8
         if (op == 0x8D && (modrm & 0xC0) == 0x80 && (modrm & 7) != 4 && d == kRecTag) lea_tag = true;
         if (op == 0x89 && (modrm & 0xC0) == 0x80 && (modrm & 7) != 4 && d == kObjTag) store_tag = true;
     }
-    return stride && lea_tag && store_tag ? disp : 0;
+    if (stride == heap || !lea_tag || !store_tag) return 0;
+    *pointers = heap;
+    return disp;
 }
 
 // The dedicated server's own function: it reads 6 arguments, so the port data doesn't call it the client's (the ring
@@ -565,13 +578,23 @@ bool install()
         if (server) game_code_missing("the tree manager's fall function (fallen trees)");
         return false;
     }
-    // Scanned to the end of the function's unwind entry (the ring's reads are all in its first fragment).
+    auto function_start = [](const uint8_t* a, DWORD64* image) -> const RUNTIME_FUNCTION* {
+        const RUNTIME_FUNCTION* r = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(a), image, nullptr);
+        return r && *image + r->BeginAddress == reinterpret_cast<DWORD64>(a) && r->EndAddress > r->BeginAddress ? r : nullptr;
+    };
     DWORD64 image = 0;
-    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(f), &image, nullptr);
+    bool moved_start = false;
+    if (!server && !function_start(f, &image)) {
+        static constexpr uint8_t kNullGroup[5] = {0x48, 0x85, 0xD2, 0x0F, 0x84};
+        if (function_start(f - 9, &image) && !memcmp(f - 9, kNullGroup, sizeof kNullGroup)) f -= 9, moved_start = true;
+    }
+    // Scanned to the end of the function's unwind entry (the ring's reads are all in its first fragment).
+    const RUNTIME_FUNCTION* rf = function_start(f, &image);
     size_t off = 0;
-    if (rf && image + rf->BeginAddress == reinterpret_cast<DWORD64>(f) && rf->EndAddress > rf->BeginAddress) {
+    bool pointers = false;
+    if (rf) {
         __try {
-            off = ring_count_offset(f, rf->EndAddress - rf->BeginAddress);
+            off = ring_count_offset(f, rf->EndAddress - rf->BeginAddress, &pointers);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             off = 0;
         }
@@ -581,13 +604,18 @@ bool install()
         return false;
     }
     g_count = off;
+    g_pointer_ring = pointers;
     void* detour = reinterpret_cast<void*>(&fall_detour);
-    if (server ? !hook_address(reinterpret_cast<uintptr_t>(f), detour, reinterpret_cast<void**>(&g_orig))
-               : !hook_game(kTreeFall, detour, reinterpret_cast<void**>(&g_orig)))
+    if (server || moved_start ? !hook_address(reinterpret_cast<uintptr_t>(f), detour, reinterpret_cast<void**>(&g_orig))
+                              : !hook_game(kTreeFall, detour, reinterpret_cast<void**>(&g_orig)))
         return false;
-    if (g_fix_tags)
+    if (g_fix_tags && g_pointer_ring) {
+        g_fix_tags = false;
+        swlog("fallen trees: the game keeps fallen-tree records in place itself since v1.15.28 (heap records); tag fix not needed");
+    } else if (g_fix_tags) {
         swlog("fallen trees: trunks' contact tags follow their records when the ring moves (count at manager +0x%zx)",
               off);
+    }
     // Spin answers: the event constructor has one caller (the host's request handler), 3 register arguments, and no
     // caller keeps a volatile register across it (check_hook_args / check_hook_preserved on client and server).
     if (spin) {

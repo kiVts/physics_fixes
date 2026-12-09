@@ -1,5 +1,5 @@
 #pragma once
-// [trains] settings: explicit opt-in to the experimental train scheduler (single player and multiplayer, not on a dedicated server).
+// [trains] settings: explicit opt-in to the experimental train scheduler (single player, multiplayer and dedicated servers).
 // Only configuration is consolidated. Runtime eligibility and dispatch guards remain in vehicle_mt.cpp.
 #include <windows.h>
 #include <cwchar>

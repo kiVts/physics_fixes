@@ -89,8 +89,6 @@ uint8_t* alloc_near(uintptr_t base, size_t size)
     return nullptr;
 }
 
-// The character offset the game stores the call's answer at: "mov byte [rsi+X], 0" and "mov [rsi+X], al" (once each)
-// in the 0x40 bytes after the call, the same X. 0 if the code isn't that.
 size_t sheltered_offset(const uint8_t* after)
 {
     uint32_t zero = 0, al = 0;

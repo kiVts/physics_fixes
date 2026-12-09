@@ -57,7 +57,7 @@ const char* rtti_name(const void* obj)
         return nullptr;
     }
 }
-bool rtti_is(const void* obj, const char* tail) // tail after ".?AV" / ".?AU"
+bool rtti_is(const void* obj, const char* tail)
 {
     const char* n = rtti_name(obj);
     return n && strcmp(n + 4, tail) == 0;

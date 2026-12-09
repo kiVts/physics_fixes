@@ -1,4 +1,5 @@
 
+#include "bullet_rtti.h" // text_range / function_of / rel32_target
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -192,6 +193,24 @@ bool server_zone12_calls(uintptr_t zone12, uintptr_t ghost)
     return calls == 1;
 }
 
+uintptr_t zone12_from_ghost(uintptr_t ghost)
+{
+    uintptr_t b = 0, e = 0, site = 0;
+    if (!bullet_rtti::text_range(&b, &e)) return 0;
+    int calls = 0;
+    __try {
+        for (uintptr_t p = b; p + 5 <= e; p++)
+            if (*reinterpret_cast<const uint8_t*>(p) == 0xE8 && bullet_rtti::rel32_target(p) == ghost) site = p, calls++;
+        if (calls != 1) return 0;
+        const uintptr_t f = bullet_rtti::function_of(site);
+        static constexpr uint8_t kSceneSync[4] = {0x48, 0x8D, 0x51, 0x48};
+        if (!f || f == site || memcmp(reinterpret_cast<const void*>(f + 10), kSceneSync, sizeof kSceneSync)) return 0;
+        return f;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 bool install()
 {
     const wchar_t* ini = settings_ini();
@@ -206,8 +225,13 @@ bool install()
             return false;
         }
     } else {
-        zone12 = game_live(kZone12), ghost = game_live(kGhostContacts);
-        if (!zone12 || !ghost) return false;
+        ghost = game_live(kGhostContacts);
+        if (!ghost) return false;
+        zone12 = game_live_if_mapped(kZone12);
+        if (!zone12 && !(zone12 = zone12_from_ghost(ghost))) {
+            game_code_missing("zone 0x12's entry (the one function calling the ghost contacts)");
+            return false;
+        }
     }
     if (!GetPrivateProfileIntW(L"heat", L"cache_boxes", 1, ini)) {
         swlog("heat boxes: off in settings.ini");
@@ -231,3 +255,12 @@ bool install()
 HookRegistrar reg{{"heat_boxes", /*needs_known_build=*/true, &install}};
 
 } // namespace
+
+// seat_pin.cpp: zone 0x12's entry on a game client (it copies Bullet's transforms into the scene objects first thing):
+// the mapped original address, else found from its one call to the ghost contacts (1.15.28 on); 0 when neither.
+uintptr_t zone12_client_entry()
+{
+    if (const uintptr_t z = game_live_if_mapped(kZone12)) return z;
+    const uintptr_t ghost = game_live(kGhostContacts);
+    return ghost ? zone12_from_ghost(ghost) : 0;
+}

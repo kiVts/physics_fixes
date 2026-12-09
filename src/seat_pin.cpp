@@ -3,6 +3,7 @@
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
+#include "seat_pin_record.h"
 #include "world.h"
 
 #include <windows.h>
@@ -11,10 +12,13 @@
 #include <cstdint>
 #include <cstring>
 
+uintptr_t zone12_client_entry(); // heat_cache.cpp
+
 namespace {
 
-constexpr uintptr_t kSceneSync = 0x1401a3b60, kIsHost = 0x140ceb6ff;
-constexpr size_t kSeatJoint = 0x158, kRecA = 0, kRecB = 8, kRecFrameA = 0x20, kRecFrameB = 0xa0, kSceneXform = 0x18;
+constexpr uintptr_t kJointMaker = 0x1401a6290, kIsHost = 0x140ceb6ff;
+constexpr size_t kSeatJoint = 0x158, kSceneXform = 0x18;
+seat_pin_record::Layout g_rec; // the joint record's fields (read from kJointMaker's code)
 
 using Sync_t = void(__fastcall*)(void*);
 Sync_t g_orig = nullptr;
@@ -69,14 +73,14 @@ int place(const uint8_t* ch, double& moved)
         if (!seat) return 1;
         const uint8_t* rec = *reinterpret_cast<const uint8_t* const*>(seat + kSeatJoint);
         if (!rec) return 1;
-        const uint8_t* a = *reinterpret_cast<const uint8_t* const*>(rec + kRecA);
-        uint8_t* b = *reinterpret_cast<uint8_t* const*>(rec + kRecB);
+        const uint8_t* a = *reinterpret_cast<const uint8_t* const*>(rec + g_rec.a);
+        uint8_t* b = *reinterpret_cast<uint8_t* const*>(rec + g_rec.b);
         uint8_t* capsule = *reinterpret_cast<uint8_t* const*>(ch + g_capsule_off);
         if (!a || !b || b != capsule) return 2;
         double wa[16], fa[16], fb[16], ifb[16], t[16], wb[16];
         memcpy(wa, a + kSceneXform, sizeof wa);
-        memcpy(fa, rec + kRecFrameA, sizeof fa);
-        memcpy(fb, rec + kRecFrameB, sizeof fb);
+        memcpy(fa, rec + g_rec.frame_a, sizeof fa);
+        memcpy(fb, rec + g_rec.frame_b, sizeof fb);
         if (!finite16(wa) || !finite16(fa) || !finite16(fb) || std::fabs(fb[15] - 1.0) > 1e-6 || std::fabs(fa[15] - 1.0) > 1e-6)
             return 2;
         inv_rigid(fb, ifb);
@@ -142,7 +146,24 @@ bool install()
         swlog("seat pin: game data not found on this build; off");
         return true;
     }
-    if (!hook_game(kSceneSync, reinterpret_cast<void*>(&sync_detour), reinterpret_cast<void**>(&g_orig))) return false;
+    const auto* maker = reinterpret_cast<const uint8_t*>(game_live(kJointMaker));
+    if (!maker) return false;
+    bool layout = false;
+    __try {
+        layout = seat_pin_record::read_layout(maker, 0x100, &g_rec);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        layout = false;
+    }
+    if (!layout) {
+        game_code_missing("seat pin: the seat joint record's layout (its maker's stores changed)");
+        return false;
+    }
+    const uintptr_t sync = zone12_client_entry();
+    if (!sync) {
+        game_code_missing("seat pin: zone 0x12's entry (scene transform copies)");
+        return false;
+    }
+    if (!hook_address(sync, reinterpret_cast<void*>(&sync_detour), reinterpret_cast<void**>(&g_orig))) return false;
     swlog("seat pin: on (a multiplayer client draws and aims from this PC's seated character where its seat is, not where the "
           "joint lagging a driven vehicle left it; \"seat pin 10s\" lines)");
     return true;

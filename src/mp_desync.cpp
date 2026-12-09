@@ -780,6 +780,11 @@ bool install()
         swlog("desync tracker: off in settings");
         return true;
     }
+    if (game_build() >= kGameBuild_1_15_28) {
+        swlog("desync tracker: not on this game version (v1.15.28 replaced the host's vehicle corrections with a delayed "
+              "transform stream; nothing here to track)");
+        return true;
+    }
     QueryPerformanceFrequency(&g_freq);
     g_vehicles_off = game_field("game", 0x16a48);
     g_find = game_ptr<Find_t>(kFindVehicle);

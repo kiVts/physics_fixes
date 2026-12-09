@@ -1,3 +1,7 @@
+0.30.0: Updated for v1.15.28; modded engine sounds play again; dedicated server text-box crash fixed.
+
+0.29.0: Crashes, fires and leaks run much faster; explosions hit the right vehicle part.
+
 0.28.3: Experimental setting splits long trains across threads; rail-connected vehicles always tick together.
 
 0.28.2: Multithreaded Lua, parallel radio and stability fixes work again after November 28's update.

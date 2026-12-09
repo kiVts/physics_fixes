@@ -102,6 +102,11 @@ bool verify(uint32_t build, Ptr base) {
 bool install() {
     const auto build = game_build();
     const auto base = game_base();
+    // 1.15.28 replaced the OpenAL engine: the profiler now reads the mm_audio object, not the channel list pinned here.
+    if (build >= kGameBuild_1_15_28) {
+        swlog("sound profiler: the game's new audio engine (v1.15.28) replaced the sound channels this pinned; not needed");
+        return true;
+    }
     if (!verify(build, base)) {
         swlog("sound profiler: unavailable, native sound lifetime bindings differ");
         return false;

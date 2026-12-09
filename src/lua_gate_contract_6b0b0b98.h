@@ -1,6 +1,3 @@
-// Generated: do not edit.
-// Build 0x6b0b0b98 (selected by game_build()). Every code unit a microcontroller onTick can run without the
-// world lock, checked by hash at start-up; anchors are found by pattern.
 #pragma once
 #include "lua_gate_types.h"
 

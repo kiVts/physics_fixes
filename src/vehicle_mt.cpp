@@ -24,6 +24,7 @@
 #include "train_config_options.h"
 #include "train_boundary.h"
 #include "vehicle_links.h"
+#include "vehicle_loop_code.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -63,9 +64,14 @@ constexpr uint8_t kPatchBytes[5] = {0x33, 0xC9, 0x89, 0x4D, 0x84}; // xor ecx,ec
 constexpr uintptr_t kBodyUpdate = 0x14049d7b0;
 constexpr uintptr_t kVehicleFn = 0x140549240;
 constexpr uintptr_t kVtConnector = 0x140b50988, kVtDoorDock = 0x140af90e8, kVtRopeHook = 0x140b600f0;
-constexpr size_t kConnectorPartner = 0x950, kDockPartner = 0x300, kRopePartnerA = 0xa98, kRopePartnerB = 0xaa0;
+// The link function (connector / door dock partners), the connector's link and unlink (its network peers): their code
+// gives the offsets (vehicle_loop_code.h).
+constexpr uintptr_t kLinkFn = 0x140547d10, kConnectorLink = 0x1403d19f0, kConnectorUnlink = 0x1403d1450;
+vehicle_loop::Links g_part{0x950, 0x300, 0xa98, 0xaa0, 0x908, 0x938, 0x880, 0x8b8};
+// The loop's layout (vehicle_loop::decode), set in install() before anything reads it.
+vehicle_loop::Layout g_lay{};
 constexpr size_t kVehFluidNets = 0x68, kVehTorqueNets = 0x80, kVehElectricNets = 0x98, kElectricPool = 0x20, kPoolInNetwork = 0x18;
-constexpr size_t kConnElectricSlot = 0x908, kConnElectricPeer = 0x938, kConnTorqueSlot = 0x880, kConnTorquePeer = 0x8b8;
+bool g_train_peers = false; // the connector network slots came from the game's code (or a build checked by hand)
 constexpr size_t kPartBody = 0x28; // the body a vehicle part (component) sits in
 constexpr uintptr_t kRayStackLoad = 0x1400ccbbc;
 constexpr uint8_t kRayStackBytes[7] = {0x48, 0x8B, 0xB1, 0xF8, 0x00, 0x00, 0x00};
@@ -90,9 +96,6 @@ struct Sink {
     bool new_build = false; // addr is the signatures' build's own address (vehicle_sinks_ported.inc), found by game_live_native
     bool required = false;
 };
-// Dedicated server: vehicle_sinks_server.inc (tools/gen_server_vehicle_sinks.py, from the server's own code) completes
-// the client lists where the server data doesn't map them. Its entries are server-native key-build addresses, kept here
-// as keys (the core isn't up during static initialization) and resolved in install() with game_live_server_native().
 constexpr uint32_t kServerSinkBuild = 0x6afb8253;
 const Sink kSinks[] = {
 #include "vehicle_sinks.inc"
@@ -148,7 +151,7 @@ using Tick_t = void(__fastcall*)(uintptr_t comp, uintptr_t rdx, uintptr_t r8, ui
                                  uintptr_t s70, uintptr_t s78, uintptr_t s80, uintptr_t s88, uintptr_t s90, uintptr_t s98, uint8_t sa0,
                                  uint8_t sa8, uintptr_t sb0, uintptr_t sb8, uintptr_t sc0);
 BodyUpdate_t g_body_update = nullptr;
-uintptr_t g_vt_conn = 0, g_vt_dock = 0, g_vt_rope = 0; // live vftable addresses (set in install)
+uintptr_t g_vt_conn = 0, g_vt_dock = 0, g_vt_rope = 0;
 
 struct Frame {
     uintptr_t list;
@@ -165,9 +168,6 @@ bool g_server = false;
 uintptr_t g_srv_args[19] = {}; // argument k at [k - 1], this call of the vehicle function
 bool g_srv_args_set = false;
 uintptr_t g_srv_world_lo = 0, g_srv_world_hi = 0;
-// The component tick's argument 10 is body + g_body_arg10, its argument 14 the dword at body + g_body_arg14 (the server's
-// vehicle body has another layout: read from its loop's code)
-uint32_t g_body_arg10 = 0x14d0, g_body_arg14 = 0x147c;
 
 template <typename T>
 T rd(uintptr_t a)
@@ -192,8 +192,9 @@ void run_vehicle(uintptr_t entry, uintptr_t veh)
     VehicleAeroObserver observer = g_aero_observer.load(std::memory_order_acquire);
     if (observer) observer(veh, true);
     const Frame& f = g_f;
+    const vehicle_loop::Layout& lay = g_lay;
     uint8_t sa8 = rd<uint8_t>(entry + 0x48);
-    uint8_t sa0 = rd<uint8_t>(veh + 0x29c);
+    uint8_t sa0 = rd<uint8_t>(veh + lay.veh_flag);
     uint32_t bi = 0;
     do {
         uintptr_t body = rd<uintptr_t>(q_at(veh, bi));
@@ -202,23 +203,25 @@ void run_vehicle(uintptr_t entry, uintptr_t veh)
         g_body_update(body, f.p12, f.p6, f.p7, f.p11, f.p8, f.list);
         if (trace) trace->body(body,2);
         release_sticky();
-        if (rd<uintptr_t>(body + 0x718)) {
-            uint32_t n = rd<uint32_t>(body + 0x460);
+        if (rd<uintptr_t>(body + lay.body_scene)) {
+            uint32_t n = rd<uint32_t>(body + lay.body_parts + 0x10);
             for (uint32_t ci = 0; ci != n; ci++) {
-                uintptr_t comp = rd<uintptr_t>(q_at(body + 0x450, ci));
+                uintptr_t comp = rd<uintptr_t>(q_at(body + lay.body_parts, ci));
                 const uintptr_t vt=rd<uintptr_t>(comp);
-                auto tick = rd<Tick_t>(vt + 0x358);
+                auto tick = rd<Tick_t>(vt + lay.tick_slot);
                 if (tl_defer && vt == g_vt_conn && train_boundary::deferred(g_train_boundary, comp)) {
                     // its partner ticks on another thread right now: run it after the join (train_run_deferred)
                     tl_defer->push_back(train_boundary::Deferred{comp, reinterpret_cast<uintptr_t>(tick), tl_defer_vehicle,
-                        static_cast<uint32_t>(tl_defer->size()), tl_trace_unit, trace_order, rd<uintptr_t>(body + 0x718), body + 0x720,
-                        body + g_body_arg10, body + 0x5d0, s30, rd<uint32_t>(body + 0x264), rd<uint32_t>(body + g_body_arg14), sa0, sa8});
+                        static_cast<uint32_t>(tl_defer->size()), tl_trace_unit, trace_order, rd<uintptr_t>(body + lay.body_scene),
+                        body + lay.body_arg6, body + lay.body_arg10, body + lay.body_arg12, s30, rd<uint32_t>(body + lay.body_arg13),
+                        rd<uint32_t>(body + lay.body_arg14), sa0, sa8});
                     ++trace_order;
                     continue;
                 }
                 if (trace) trace->component(comp,1,tl_trace_unit,trace_order);
-                tick(comp, f.p2, f.p4, f.p6, rd<uintptr_t>(body + 0x718), body + 0x720, s30, f.p5, f.p7, body + g_body_arg10, f.p8, body + 0x5d0,
-                     rd<uint32_t>(body + 0x264), rd<uint32_t>(body + g_body_arg14), f.p11, f.p12, f.p13, f.p14, f.p15, f.p9, sa0, sa8, f.p3, f.list, f.p19);
+                tick(comp, f.p2, f.p4, f.p6, rd<uintptr_t>(body + lay.body_scene), body + lay.body_arg6, s30, f.p5, f.p7,
+                     body + lay.body_arg10, f.p8, body + lay.body_arg12, rd<uint32_t>(body + lay.body_arg13),
+                     rd<uint32_t>(body + lay.body_arg14), f.p11, f.p12, f.p13, f.p14, f.p15, f.p9, sa0, sa8, f.p3, f.list, f.p19);
                 if (trace) trace->component(comp,2,tl_trace_unit,trace_order);
                 ++trace_order;
                 release_sticky();
@@ -285,7 +288,7 @@ void z33_vcalls(uintptr_t veh)
 void run_vehicle33(uintptr_t entry, uintptr_t veh, Ring32* acc)
 {
     const Z33Frame& f = g_z;
-    g_body_pass(veh, f.p2, f.p3, f.p4, f.p5, veh + 0x190, f.p7, f.p8, f.p9, f.p10, veh + 0x30, f.p12, f.p13, rd<uint8_t>(veh + 0x29c),
+    g_body_pass(veh, f.p2, f.p3, f.p4, f.p5, veh + 0x190, f.p7, f.p8, f.p9, f.p10, veh + 0x30, f.p12, f.p13, rd<uint8_t>(veh + g_lay.veh_flag),
                 rd<uint8_t>(entry + 0x48), f.list + 0x70, reinterpret_cast<U64>(acc), rd<uint32_t>(veh + 0x178), f.p19, f.p20);
     release_sticky();
     for (int k = 0; k < 4; k++) *reinterpret_cast<uint64_t*>(veh + 0x140 + 8 * k) = 0;
@@ -331,6 +334,7 @@ uint8_t* g_post_stub = nullptr;
 void* g_tramps[kNumSinks];
 uintptr_t g_world_lo = 0, g_world_hi = 0; // the world object (set per tick in read_frame)
 constexpr uintptr_t kWorldFromList = 0x16a68, kWorldSize = 845799;
+uintptr_t g_vt_game = 0;
 
 std::atomic<uint64_t> g_sink_calls[kNumSinks], g_sink_cycles[kNumSinks], g_sticky_by_sink[kNumSinks], g_sticky_n_by_sink[kNumSinks], g_upgrades_by_sink[kNumSinks];
 std::atomic<uint64_t> g_wait_cycles{0}, g_overflow{0}, g_sticky_holds{0}, g_sticky_cycles{0}, g_cond_free{0}, g_shared_calls{0}, g_upgrades{0};
@@ -1169,9 +1173,9 @@ bool build_units()
         for (uint32_t bi = 0; bi < nb; bi++) {
             uintptr_t body = rd<uintptr_t>(q_at(veh, bi));
             g_body_owner.push_back(vehicle_links::BodyOwner{body, v});
-            const auto* components = rd<const uintptr_t*>(body + 0x450);
-            const uint32_t capacity = rd<uint32_t>(body + 0x458), head = rd<uint32_t>(body + 0x45c);
-            uint32_t nc = rd<uint32_t>(body + 0x460);
+            const auto* components = rd<const uintptr_t*>(body + g_lay.body_parts);
+            const uint32_t capacity = rd<uint32_t>(body + g_lay.body_parts + 8), head = rd<uint32_t>(body + g_lay.body_parts + 0xc);
+            uint32_t nc = rd<uint32_t>(body + g_lay.body_parts + 0x10);
             cost += 1 + nc;
             if (nc && (!components || head >= capacity || nc > capacity)) return false;
             for (const auto part : physics::ring_segments(components, capacity, head, nc)) for (uintptr_t comp : part) {
@@ -1180,11 +1184,11 @@ bool build_units()
                     g_damaged++;
                     if (vt == vt_mc) g_damaged_mc++;
                 }
-                if (vt == vt_conn) g_links.push_back(Link{comp, rd<uintptr_t>(comp + kConnectorPartner), v, 0});
-                else if (vt == vt_dock) g_links.push_back(Link{comp, rd<uintptr_t>(comp + kDockPartner), v, 1});
+                if (vt == vt_conn) g_links.push_back(Link{comp, rd<uintptr_t>(comp + g_part.connector), v, 0});
+                else if (vt == vt_dock) g_links.push_back(Link{comp, rd<uintptr_t>(comp + g_part.dock), v, 1});
                 else if (vt == vt_rope) {
-                    g_links.push_back(Link{comp, rd<uintptr_t>(comp + kRopePartnerA), v, 2});
-                    g_links.push_back(Link{comp, rd<uintptr_t>(comp + kRopePartnerB), v, 2});
+                    g_links.push_back(Link{comp, rd<uintptr_t>(comp + g_part.rope_a), v, 2});
+                    g_links.push_back(Link{comp, rd<uintptr_t>(comp + g_part.rope_b), v, 2});
                 } else if (vt_radio && vt == vt_radio) radio = true;
             }
         }
@@ -1371,7 +1375,7 @@ int unit_ring_raw(const Unit& u, const double (*players)[3], int np)
             uintptr_t veh = g_veh[v].veh;
             uint32_t nb = rd<uint32_t>(veh + 0x10);
             for (uint32_t bi = 0; bi < nb; bi++) {
-                uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(veh, bi)) + 0x718);
+                uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(veh, bi)) + g_lay.body_scene);
                 if (!so) continue;
                 const double* p = reinterpret_cast<const double*>(so + 0x78);
                 if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
@@ -1685,8 +1689,8 @@ void vehicle_seats(uintptr_t veh, FarVeh& f)
     uint32_t nb = rd<uint32_t>(veh + 0x10);
     for (uint32_t bi = 0; bi < nb; bi++) {
         uintptr_t body = rd<uintptr_t>(q_at(veh, bi));
-        uint32_t nc = rd<uint32_t>(body + 0x460);
-        for (uint32_t ci = 0; ci < nc; ci++) g_comps.push_back(rd<uintptr_t>(q_at(body + 0x450, ci)));
+        uint32_t nc = rd<uint32_t>(body + g_lay.body_parts + 0x10);
+        for (uint32_t ci = 0; ci < nc; ci++) g_comps.push_back(rd<uintptr_t>(q_at(body + g_lay.body_parts, ci)));
     }
     int hits = 0;
     bool player = false;
@@ -1696,12 +1700,13 @@ void vehicle_seats(uintptr_t veh, FarVeh& f)
     g_st.seat_hits += hits;
 }
 
+// The vehicle's body scene objects (g_lay.body_scene), sorted.
 void body_scenes(uintptr_t veh, std::vector<uintptr_t>& out)
 {
     out.clear();
     uint32_t nb = rd<uint32_t>(veh + 0x10);
     for (uint32_t bi = 0; bi < nb; bi++)
-        if (uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(veh, bi)) + 0x718)) out.push_back(so);
+        if (uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(veh, bi)) + g_lay.body_scene)) out.push_back(so);
     std::sort(out.begin(), out.end());
 }
 
@@ -1712,7 +1717,7 @@ double vehicle_d2(uintptr_t veh, const double (*players)[3], int np, bool& low, 
     anchored = false;
     uint32_t nb = rd<uint32_t>(veh + 0x10);
     for (uint32_t bi = 0; bi < nb; bi++) {
-        uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(veh, bi)) + 0x718);
+        uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(veh, bi)) + g_lay.body_scene);
         if (!so) continue;
         const double* p = reinterpret_cast<const double*>(so + 0x78);
         if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) {
@@ -1922,7 +1927,7 @@ void lod_publish_physics_raw()
                     uintptr_t veh = g_veh[v].veh;
                     uint32_t nb = rd<uint32_t>(veh + 0x10);
                     for (uint32_t bi = 0; bi < nb; bi++)
-                        if (uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(veh, bi)) + 0x718)) {
+                        if (uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(veh, bi)) + g_lay.body_scene)) {
                             g_far_cands.push_back(far_logic::Cand{so, g_veh[v].id, n.f->crew});
                             g_pubst.bodies++;
                         } else g_pubst.no_body++;
@@ -2012,7 +2017,7 @@ void lod_after(bool reordered)
     }
     for (const Unit& u : g_units) {
         if (!u.lod) continue;
-        uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(g_veh[u.vehicles[0]].veh, 0)) + 0x718);
+        uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(g_veh[u.vehicles[0]].veh, 0)) + g_lay.body_scene);
         if (!so) continue;
         const float* vel = reinterpret_cast<const float*>(so + 0x98);
         double sp = std::sqrt(double(vel[0]) * vel[0] + double(vel[1]) * vel[1] + double(vel[2]) * vel[2]);
@@ -2121,7 +2126,7 @@ void count_far_work_raw()
             g_fw.n[c]++, g_fw.cyc[c] += per;
             bool idle = g_fw_events[v] == 0;
             if (idle) {
-                uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(g_veh[v].veh, 0)) + 0x718);
+                uintptr_t so = rd<uintptr_t>(rd<uintptr_t>(q_at(g_veh[v].veh, 0)) + g_lay.body_scene);
                 if (so) {
                     const float* vel = reinterpret_cast<const float*>(so + 0x98);
                     double sp = std::sqrt(double(vel[0]) * vel[0] + double(vel[1]) * vel[1] + double(vel[2]) * vel[2]);
@@ -2256,16 +2261,16 @@ bool allocation_of(uintptr_t a, uintptr_t* lo, uintptr_t* hi)
     return true;
 }
 
-// The queues read_frame tracks, from the frame values (the same sub-object layout on both builds)
 void set_queue_headers(const Frame& f, uintptr_t arg10)
 {
     const uintptr_t arg11 = f.p11, arg12 = f.p12, arg14 = f.p14;
     const uintptr_t headers[kNumQueues] = {f.p5 + 0x30,  arg11 + 0x1178, arg11 + 0x11f0, arg14,         arg14 + 0x18, arg14 + 0x30,
                                            arg10 + 0x10, arg12 + 0x20,   arg12 + 0x38,   arg12 + 0x68, arg12 + 0x80, arg12 + 0xc8};
+    const bool others = arg10 && game_build() < kGameBuild_1_15_28;
     for (int i = 0; i < kNumQueues; i++) {
-        g_queues[i].header = headers[i];
+        g_queues[i].header = i == kQPhysics || others ? headers[i] : 0;
         g_queues[i].tracked = 0;
-        g_queues[i].before = rd<uint32_t>(headers[i] + 0x10);
+        g_queues[i].before = q_count(g_queues[i]);
     }
 }
 
@@ -2303,36 +2308,95 @@ bool read_frame_server(uintptr_t r13, uintptr_t rdi, uintptr_t r14)
     return true;
 }
 
+bool game_object_of(uintptr_t list, uintptr_t* lo, uintptr_t* hi)
+{
+    if (!g_vt_game) return false;
+    __try {
+        for (uintptr_t g = list & ~uintptr_t(0x1f), n = 0; n < 0x40000 / 0x20; g -= 0x20, n++) {
+            if (*reinterpret_cast<const uintptr_t*>(g) != g_vt_game) continue;
+            const uintptr_t q = *reinterpret_cast<const uintptr_t*>(g - 8);
+            if (q > g - 8 || g - q > 8 + 0x1f) return false;
+            const HANDLE heap = GetProcessHeap();
+            if (!HeapValidate(heap, 0, reinterpret_cast<LPCVOID>(q))) return false;
+            const SIZE_T size = HeapSize(heap, 0, reinterpret_cast<LPCVOID>(q));
+            if (size == static_cast<SIZE_T>(-1) || q + size <= list + 0x340 || q + size - g < 0x80000 || q + size - g > 0x400000)
+                return false;
+            *lo = g, *hi = q + size;
+            return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+uintptr_t g_block_list = 0, g_block_lo = 0, g_block_hi = 0; // the last list game_object_of was asked about, its answer
+bool g_block_logged = false;
+
 bool read_frame(uintptr_t rbp, uintptr_t r13, uintptr_t rdi, uintptr_t r14)
 {
     if (g_server) return read_frame_server(r13, rdi, r14);
     Frame& f = g_f;
+    const vehicle_loop::Layout& l = g_lay; // the frame slots the loop reads (the same on every client build so far)
     f.list = r13;
-    f.p2 = rd<uintptr_t>(rbp + 0x38);
-    f.p3 = rd<uintptr_t>(rbp - 0x38);
-    f.p4 = rd<uintptr_t>(rbp - 0x10);
-    f.p5 = rd<uintptr_t>(rbp - 0x30);
-    f.p6 = rd<uintptr_t>(rbp - 0x68);
-    f.p7 = rd<uintptr_t>(rbp - 0x28);
-    f.p8 = rd<uintptr_t>(rbp - 0x18);
-    f.p9 = rd<uintptr_t>(rbp + 0x18);
-    f.p11 = rd<uintptr_t>(rbp - 0x20);
-    f.p12 = rd<uintptr_t>(rbp - 0x48);
-    f.p13 = rd<uintptr_t>(rbp + 0x20);
-    f.p14 = rd<uintptr_t>(rbp + 0x30);
-    f.p15 = rd<uintptr_t>(rbp + 0x10);
-    f.p19 = rd<uintptr_t>(rbp + 0x28);
-    const uintptr_t arg12_off = per_build<uintptr_t>(0xb6568, 0xb6560), arg10_off = per_build<uintptr_t>(0x3668, 0x3670);
-    bool ok = rdi == f.p12 && r14 == f.p6 && f.p5 == r13 + 0x1b40 && f.p11 == r13 + 0x358 && f.p12 == r13 + arg12_off && f.p14 == r13 + 0x1668;
+    f.p2 = rd<uintptr_t>(rbp + l.frame(0x38));
+    f.p3 = rd<uintptr_t>(rbp + l.frame(-0x38));
+    f.p4 = rd<uintptr_t>(rbp + l.frame(-0x10));
+    f.p5 = rd<uintptr_t>(rbp + l.frame(-0x30));
+    f.p6 = rd<uintptr_t>(rbp + l.frame(-0x68));
+    f.p7 = rd<uintptr_t>(rbp + l.frame(-0x28));
+    f.p8 = rd<uintptr_t>(rbp + l.frame(-0x18));
+    f.p9 = rd<uintptr_t>(rbp + l.frame(0x18));
+    f.p11 = rd<uintptr_t>(rbp + l.frame(-0x20));
+    f.p12 = rd<uintptr_t>(rbp + l.frame(-0x48));
+    f.p13 = rd<uintptr_t>(rbp + l.frame(0x20));
+    f.p14 = rd<uintptr_t>(rbp + l.frame(0x30));
+    f.p15 = rd<uintptr_t>(rbp + l.frame(0x10));
+    f.p19 = rd<uintptr_t>(rbp + l.frame(0x28));
+    // the world block: the game state object holding the list, found in memory once per list
+    if (r13 != g_block_list) {
+        g_block_list = r13;
+        if (!game_object_of(r13, &g_block_lo, &g_block_hi)) g_block_lo = g_block_hi = 0;
+        g_block_logged = false;
+    }
+    const bool before_1_15_28 = game_build() < kGameBuild_1_15_28;
+    uintptr_t lo = g_block_lo, hi = g_block_hi, arg10 = 0;
+    bool ok = rdi == f.p12 && r14 == f.p6;
+    if (before_1_15_28) {
+        const uintptr_t arg12_off = per_build<uintptr_t>(0xb6568, 0xb6560), arg10_off = per_build<uintptr_t>(0x3668, 0x3670);
+        const uintptr_t old_lo = r13 - per_build<uintptr_t>(kWorldFromList, kWorldFromList + 8);
+        ok = ok && f.p5 == r13 + 0x1b40 && f.p11 == r13 + 0x358 && f.p12 == r13 + arg12_off && f.p14 == r13 + 0x1668;
+        if (ok && !g_block_logged && (lo != old_lo || hi - lo > kWorldSize)) {
+            g_block_logged = true;
+            if (!hi)
+                swlog("vehicle logic: the game state object wasn't found in memory; using this build's offsets");
+            else
+                swlog("vehicle logic: the game state object found in memory (%llx..%llx) isn't the one this build's offsets give"
+                      " (%llx, %u bytes); using the offsets", static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi),
+                      static_cast<unsigned long long>(old_lo), static_cast<unsigned>(kWorldSize));
+        }
+        lo = old_lo, hi = old_lo + kWorldSize;
+        arg10 = r13 - arg10_off;
+    } else {
+        // from 1.15.28 on (the game object and the world shrank and grew in several places): the sub-objects the loop
+        // passes must lie in the game state object found in memory
+        auto inside = [&](uintptr_t x) { return x - lo < hi - lo; };
+        ok = ok && hi && inside(r13) && inside(f.p5) && inside(f.p11) && inside(f.p12) && inside(f.p14);
+    }
+    if (ok && !g_block_logged && g_block_hi) {
+        g_block_logged = true;
+        swlog("vehicle logic: world block (the game state object) %llu KB, the object list at +0x%llx",
+              static_cast<unsigned long long>((g_block_hi - g_block_lo) >> 10), static_cast<unsigned long long>(r13 - g_block_lo));
+    }
     if (!ok && !g_frame_bad_logged) {
         g_frame_bad_logged = true;
-        swlog("vehicle logic: the loop's frame isn't laid out as expected (rdi %d r14 %d scene %d arg11 %d arg12 %d arg14 %d); running the original loop",
-              rdi == f.p12, r14 == f.p6, f.p5 == r13 + 0x1b40, f.p11 == r13 + 0x358, f.p12 == r13 + arg12_off, f.p14 == r13 + 0x1668);
+        swlog("vehicle logic: the loop's frame isn't laid out as expected (rdi %d r14 %d, world block %s, scene %llx arg11 %llx"
+              " arg12 %llx arg14 %llx from the list); running the original loop", rdi == f.p12, r14 == f.p6,
+              hi ? "found" : "NOT found", static_cast<unsigned long long>(f.p5 - r13), static_cast<unsigned long long>(f.p11 - r13),
+              static_cast<unsigned long long>(f.p12 - r13), static_cast<unsigned long long>(f.p14 - r13));
     }
     if (!ok) return false;
-    g_world_lo = r13 - per_build<uintptr_t>(kWorldFromList, kWorldFromList + 8);
-    g_world_hi = g_world_lo + kWorldSize;
-    set_queue_headers(f, r13 - arg10_off);
+    g_world_lo = lo, g_world_hi = hi;
+    set_queue_headers(f, arg10);
     return true;
 }
 
@@ -2364,7 +2428,7 @@ bool collect_raw(uintptr_t list)
 bool g_units_ready = false;
 uint32_t g_units_list_count = 0, g_units_list_head = 0;
 
-// Train scheduler ([trains] enabled, off by default; single player and multiplayer, not on a dedicated server): splits a large group of vehicles joined by connectors
+// Train scheduler ([trains] enabled, off by default; single player, multiplayer and dedicated servers): splits a large group of vehicles joined by connectors
 // into chunks that run on different threads. Only the update thread writes this state. Connectors whose partner lands in
 // another chunk are left out of the parallel phase and tick after the join (train_boundary.h), so two connected vehicles
 // never tick at the same time; groups with docks, ropes or one-sided connector links are never split.
@@ -2443,9 +2507,9 @@ bool train_shared_keys(const std::vector<int>& vehicles, std::vector<std::vector
     }
     for (const Link& l : g_links) {
         if (l.kind != 0 || !l.partner || l.vehicle < 0 || size_t(l.vehicle) >= pos.size() || pos[size_t(l.vehicle)] < 0) continue;
-        const uintptr_t electric = rd<uintptr_t>(l.comp + kConnElectricPeer), torque = rd<uintptr_t>(l.comp + kConnTorquePeer);
-        if (electric && electric != l.partner + kConnElectricSlot) return false;
-        if (torque && torque != l.partner + kConnTorqueSlot) return false;
+        const uintptr_t electric = rd<uintptr_t>(l.comp + g_part.electric_peer), torque = rd<uintptr_t>(l.comp + g_part.torque_peer);
+        if (electric && electric != l.partner + g_part.electric_slot) return false;
+        if (torque && torque != l.partner + g_part.torque_slot) return false;
         // a peered pair that may not be cut: both ends get the same token, even if only one side holds the peer
         if ((electric && !kTrainCutElectric) || (torque && !kTrainCutTorque)) {
             const uintptr_t token = std::min(l.comp, l.partner);
@@ -3104,11 +3168,6 @@ void train_prepare_multi(Mode mode)
         train_skip("inactive: requires normal parallel mode, antenna grouping or the verified radio phase, LOD/isolate off, and no aero observer");
         return;
     }
-    // Multiplayer: the host's split is the authoritative simulation like any other host tick; on a client the split only
-    // changes its own replica of the logic (presentation; the host's state and corrections still win). Memory safety
-    // is the same everywhere. A dedicated server reads the vehicle through its own layout, which these reads
-    // (train_shared_keys, the connector peers) haven't been checked against: off there.
-    if (g_server) {train_missing("inactive: not on a dedicated server yet");return;}
     std::vector<uint32_t> all_ids;
     for (const auto& v : g_veh) all_ids.push_back(v.id);
     if (!train_parallel::unique_nonzero(all_ids)) { train_skip("inactive: invalid vehicle IDs"); return; }
@@ -3456,8 +3515,7 @@ bool train_adaptive_eligible(const std::vector<uint32_t>& ids,bool allow_single,
 void train_adaptive_select_sample(double cyc_ms) {
     if (g_train_stopped || !g_train_adaptive_targets.empty()) return;
     if (GetTickCount64() < g_train_cooldown_until) {train_adaptive_reset_samples();return;}
-    if (g_server ||
-        !g_lua_on || g_lua_kill.load() || (!g_group_radios && !g_radio_native_phase) || !g_vt_conn || !g_vt_dock || !g_vt_rope ||
+    if (!g_lua_on || g_lua_kill.load() || (!g_group_radios && !g_radio_native_phase) || !g_vt_conn || !g_vt_dock || !g_vt_rope ||
         g_lod_logic || g_isolate_s || g_aero_observer.load() || g_threads<1 || g_train_auto_native.size()>1024 || g_veh.size()>8192) {
         train_adaptive_reset_samples();return;
     }
@@ -3622,7 +3680,7 @@ void train_config(const std::wstring& ini)
     g_profile_groups=true;
     QueryPerformanceFrequency(&g_train_qpf);QueryPerformanceCounter(&g_train_qpc0);g_train_tsc0=__rdtsc();
     g_train_adaptive_budget_us=config.budget_us;
-    swlog("train configuration: [trains] enabled; experimental; single player and multiplayer (host and clients), not on a dedicated server");
+    swlog("train configuration: [trains] enabled; experimental; single player, multiplayer (host and clients) and dedicated servers");
     swlog("train recovery: automatic eligibility retries enabled; 2000 ms checks, two consecutive eligible observations, 15000 ms replan cooldown; global fallback retained");
     swlog("train global topology: monitoring all connected native memberships every batch; singleton churn ignored; global fallback retained");
     swlog("train dynamic: replanning; limit %u (zero unlimited), %u samples at %u ms, initial 10000 ms / recovery %u ms stable topology, debounce %u ms; cumulative budgets unchanged",0u,g_train_required_samples,g_train_sample_ms,g_train_recovery_ms,g_train_debounce_ms);
@@ -4038,8 +4096,8 @@ uint8_t* make_z33_stub(uint8_t* mem, uintptr_t done, uintptr_t body)
 
 // Dedicated server: the loop in the server's vehicle function, found in its own code. Its start is "xor ecx,ecx;
 // mov [rbp-0x7c],ecx; test eax,eax; je after" (eax = the list count loaded just before: the stub's original path loads
-// it again), its first instruction reads the list ring, and every instruction vl_run / run_vehicle stand in for must be
-// in the loop as on the client. The two body offsets that differ come from the loop's own code.
+// it again); after alignment padding the loop itself, which must be the audited loop (vehicle_loop::decode: the body /
+// vehicle fields, the tick slot and the frame slots come from it) ending right at the je's target.
 struct ServerLoop {
     uintptr_t patch = 0, body = 0, done = 0;
 };
@@ -4057,64 +4115,33 @@ const uint8_t* find_bytes(const uint8_t* from, const uint8_t* to, const uint8_t*
     return hit;
 }
 
-bool find_server_loop(uintptr_t fn, uintptr_t body_update)
+const char* find_server_loop(uintptr_t fn, uintptr_t body_update)
 {
     DWORD64 image = 0;
     const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(fn, &image, nullptr);
-    if (!rf || image + rf->BeginAddress != fn) return false;
+    if (!rf || image + rf->BeginAddress != fn) return "the vehicle function isn't a function start";
     const uint8_t* b = reinterpret_cast<const uint8_t*>(fn);
     const uint8_t* e = reinterpret_cast<const uint8_t*>(image + rf->EndAddress);
     static const uint8_t head[] = {0x33, 0xC9, 0x89, 0x4D, 0x84, 0x85, 0xC0, 0x0F, 0x84}; // xor ecx,ecx; mov [rbp-0x7c],ecx; test eax,eax; je
     int n = 0;
     const uint8_t* at = find_bytes(b, e, head, sizeof head, &n);
-    if (n != 1 || at + 13 > e) return false;
+    if (n != 1 || at + 13 > e) return "the loop's start isn't there once";
     int32_t rel = 0;
     memcpy(&rel, at + 9, 4);
     const uint8_t* done = at + 13 + rel;
-    if (done <= at || done > e) return false;
+    if (done <= at || done > e) return "the loop's end is outside the function";
     static const uint8_t first[] = {0x41, 0x8B, 0x85, 0x2C, 0x03, 0x00, 0x00};
-    if (!find_bytes(at + 13, std::min(at + 13 + 16 + sizeof first, done), first, sizeof first, &n) || n != 1) return false;
-    struct Need {
-        std::initializer_list<uint8_t> bytes;
-    };
-    static const Need needs[] = {
-        {{0x44, 0x0F, 0xB6, 0x62, 0x48}},
-        {{0x0F, 0xB6, 0x86, 0x9C, 0x02, 0x00, 0x00}},
-        {{0x48, 0x83, 0xBB, 0x18, 0x07, 0x00, 0x00, 0x00}},
-        {{0x44, 0x8B, 0xB3, 0x60, 0x04, 0x00, 0x00}},
-        {{0x8B, 0x83, 0x5C, 0x04, 0x00, 0x00}},
-        {{0xF7, 0xB3, 0x58, 0x04, 0x00, 0x00}},
-        {{0x48, 0x8B, 0x83, 0x50, 0x04, 0x00, 0x00}},
-        {{0x4C, 0x8D, 0x8B, 0x20, 0x07, 0x00, 0x00}},
-        {{0x8B, 0x83, 0x64, 0x02, 0x00, 0x00}},
-        {{0x41, 0xFF, 0x92, 0x58, 0x03, 0x00, 0x00}},
-        {{0x41, 0x3B, 0x8D, 0x30, 0x03, 0x00, 0x00}},
-    };
-    for (const Need& need : needs) {
-        const uint8_t* q = find_bytes(at, done, need.bytes.begin(), need.bytes.size(), &n);
-        if (!q || n != 1) return false;
-    }
-    static const uint8_t a10[] = {0x48, 0x8D, 0x93, 0xD0, 0x05, 0x00, 0x00, 0x4C, 0x8D, 0x83};
-    const uint8_t* q = find_bytes(at, done, a10, sizeof a10, &n);
-    if (!q || n != 1) return false;
-    uint32_t off10 = 0, off14 = 0;
-    memcpy(&off10, q + sizeof a10, 4);
-    static const uint8_t a14_tail[] = {0x89, 0x44, 0x24, 0x68};
-    q = find_bytes(at, done, a14_tail, sizeof a14_tail, &n);
-    if (!q || n != 1 || q - at < 6 || q[-6] != 0x8B || q[-5] != 0x83) return false;
-    memcpy(&off14, q - 4, 4);
-    // the body update right before: mov rcx,rbx; call body_update
-    static const uint8_t upd[] = {0x48, 0x8B, 0xCB, 0xE8};
-    q = find_bytes(at, done, upd, sizeof upd, &n);
-    if (!q || n != 1) return false;
-    memcpy(&rel, q + 4, 4);
-    if (reinterpret_cast<uintptr_t>(q + 8) + rel != body_update) return false;
-    if (off10 < 0x800 || off10 > 0x4000 || off14 < 0x800 || off14 > 0x4000) return false;
-    g_body_arg10 = off10, g_body_arg14 = off14;
+    const uint8_t* loop = find_bytes(at + 13, std::min(at + 13 + 16 + sizeof first, done), first, sizeof first, &n);
+    if (!loop || n != 1) return "the loop's first instruction isn't there";
+    vehicle_loop::Layout lay;
+    if (done - loop != static_cast<ptrdiff_t>(sizeof vehicle_loop::kLoop)) return "the loop isn't the audited loop's length";
+    if (const char* why = vehicle_loop::decode(loop, done - loop, reinterpret_cast<uintptr_t>(loop), lay)) return why;
+    if (lay.body_update != body_update) return "the loop calls another body update";
+    g_lay = lay;
     g_srv_loop.patch = reinterpret_cast<uintptr_t>(at);
     g_srv_loop.body = g_srv_loop.patch + 5;
     g_srv_loop.done = reinterpret_cast<uintptr_t>(done);
-    return true;
+    return nullptr;
 }
 
 using VehFn_t = uintptr_t(__fastcall*)(U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64);
@@ -4207,6 +4234,53 @@ uint8_t* alloc_near(uintptr_t target, size_t size)
     return nullptr;
 }
 
+// The link partners (connector / door dock from the link function, rope hook from its tick) and the connector's network
+// slots (connector link / unlink), from the game's code (vehicle_loop_code.h); g_lay must be set (the tick slot). Before
+// 1.15.28 the values checked by hand stand where a function can't be read; from 1.15.28 on, nullptr only when all three
+// partners were read (the network slots switch split trains off when missing). SEH only: no unwinding objects here.
+const char* read_links_raw(vehicle_loop::Links* out, bool* peers)
+{
+    __try {
+        const auto* link = reinterpret_cast<const uint8_t*>(live(kLinkFn));
+        if (!link) return "the link function isn't mapped";
+        if (const char* why = vehicle_loop::decode_link(link, vehicle_loop::code_extent(link, 0x800), *out)) return why;
+        if (!g_vt_rope) return "the rope hook class isn't mapped";
+        const auto* rope = reinterpret_cast<const uint8_t*>(reinterpret_cast<const uintptr_t*>(g_vt_rope)[g_lay.tick_slot / 8]);
+        if (const char* why = vehicle_loop::decode_rope(rope, vehicle_loop::code_extent(rope, 0x2000), *out)) return why;
+        // the network slots: only the split-train scheduler needs them (on a dedicated server these may not be mapped)
+        const auto* clink = reinterpret_cast<const uint8_t*>(game_live_if_mapped(kConnectorLink));
+        const auto* unlink = reinterpret_cast<const uint8_t*>(game_live_if_mapped(kConnectorUnlink));
+        *peers = clink && unlink &&
+                 !vehicle_loop::decode_connector_networks(clink, vehicle_loop::code_extent(clink, 0x4000), unlink,
+                                                          vehicle_loop::code_extent(unlink, 0x600), *out);
+        return nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return "reading the game's code faulted";
+    }
+}
+
+const char* read_links()
+{
+    vehicle_loop::Links k = g_part; // the values checked by hand, kept where the code doesn't give one
+    bool peers = false;
+    const char* why = read_links_raw(&k, &peers);
+    if (game_build() < kGameBuild_1_15_28) {
+        // what the code gives must be what was checked by hand; a difference is logged and the checked values used
+        const vehicle_loop::Links& h = g_part;
+        if (why || k.connector != h.connector || k.dock != h.dock || k.rope_a != h.rope_a || k.rope_b != h.rope_b ||
+            (peers && (k.electric_slot != h.electric_slot || k.electric_peer != h.electric_peer || k.torque_slot != h.torque_slot ||
+                       k.torque_peer != h.torque_peer)))
+            swlog("vehicle logic: the link partners read from the code (%s) aren't this build's checked ones; using those",
+                  why ? why : "different offsets");
+        g_train_peers = true;
+        return nullptr;
+    }
+    if (why) return why;
+    g_part = k;
+    g_train_peers = peers;
+    return nullptr;
+}
+
 bool verified_radio_phase()
 {
     const radio_phase::Audited* audited = radio_phase::audited_for(game_build());
@@ -4224,8 +4298,8 @@ bool verified_radio_phase()
         int32_t displacement = 0;
         memcpy(&displacement, call + 1, sizeof displacement);
         const uintptr_t mixer = reinterpret_cast<uintptr_t>(call + 5) + displacement;
-        const uintptr_t antenna = reinterpret_cast<const uintptr_t*>(g_vt_radio)[107];
-        if (mixer < base || mixer > end || radio_phase::mixer_size > end - mixer ||
+        const uintptr_t antenna = reinterpret_cast<const uintptr_t*>(g_vt_radio)[audited->antenna_slot];
+        if (mixer < base || mixer > end || audited->mixer_bytes > end - mixer ||
             antenna < base || antenna > end || radio_phase::antenna_size > end - antenna) return false;
         return radio_phase::matches(*audited, loop + radio_phase::tail_offset,
                                     reinterpret_cast<const uint8_t*>(mixer), reinterpret_cast<const uint8_t*>(antenna));
@@ -4294,9 +4368,14 @@ bool install()
     uint8_t ray_reg = 0xC6; // mov rsi, rax
     if (g_server) {
         const uintptr_t fn = live(kVehicleFn), update = live(kBodyUpdate);
-        if (!fn || !update) return false; // logged and counted: not ported to this server build
-        if (!find_server_loop(fn, update)) {
-            game_code_missing("the vehicle loop in the server's vehicle function (not the expected code)");
+        if (!fn || !update) {
+            g_mode = kOff;
+            return false; // logged and counted: not ported to this server build
+        }
+        if (const char* why = find_server_loop(fn, update)) {
+            swlog("vehicle logic: the server's vehicle loop: %s", why);
+            game_code_missing("the vehicle loop in the server's vehicle function (not the audited code)");
+            g_mode = kOff;
             return false;
         }
         loop_patch = g_srv_loop.patch, loop_body = g_srv_loop.body, loop_done = g_srv_loop.done;
@@ -4306,19 +4385,55 @@ bool install()
             const uint8_t* q = find_bytes(reinterpret_cast<const uint8_t*>(rt), reinterpret_cast<const uint8_t*>(rt) + 0x40, load, sizeof load, &n);
             if (q && n == 1) ray_load = reinterpret_cast<uintptr_t>(q), ray_reg = 0xC5;
         }
-        swlog("vehicle logic: dedicated server: the vehicle loop found in the server's own code (vehicle body: tick arguments at"
-              " +0x%x / +0x%x); frame values from the function's arguments", g_body_arg10, g_body_arg14);
+        swlog("vehicle logic: dedicated server: the vehicle loop found in the server's own code; frame values from the function's"
+              " arguments");
     } else {
         for (uintptr_t a : {kLoopPatch, kLoopBody, kLoopDone, kRayStackLoad})
             if (!game_live_if_mapped(a)) return live(a) != 0; // logs and counts the miss
         loop_patch = live(kLoopPatch), loop_body = live(kLoopBody), loop_done = live(kLoopDone), ray_load = live(kRayStackLoad);
         if (memcmp(reinterpret_cast<const uint8_t*>(loop_patch), kPatchBytes, sizeof kPatchBytes) != 0) {
             swlog("vehicle logic: the loop isn't the expected code at %llx; off", static_cast<unsigned long long>(kLoopPatch));
+            g_mode = kOff;
+            return true;
+        }
+        // the loop itself (after its empty-list test and alignment padding) up to its done label: the audited loop, its
+        // fields, tick slot and frame slots read from it
+        const char* why = "the loop's first instruction isn't where expected";
+        static const uint8_t first[] = {0x41, 0x8B, 0x85, 0x2C, 0x03, 0x00, 0x00};
+        for (uintptr_t at = loop_body; at < loop_body + 0x20; at++)
+            if (!memcmp(reinterpret_cast<const void*>(at), first, sizeof first)) {
+                why = loop_done - at != sizeof vehicle_loop::kLoop
+                          ? "the loop isn't the audited loop's length"
+                          : vehicle_loop::decode(reinterpret_cast<const uint8_t*>(at), loop_done - at, at, g_lay);
+                if (!why && g_lay.body_update != live(kBodyUpdate)) why = "the loop calls another body update";
+                break;
+            }
+        if (why) {
+            swlog("vehicle logic: the vehicle loop: %s; off", why);
+            game_code_missing("the vehicle loop (not the audited code)");
+            g_mode = kOff;
             return true;
         }
     }
     g_body_update = reinterpret_cast<BodyUpdate_t>(live(kBodyUpdate));
     g_vt_conn = live(kVtConnector), g_vt_dock = live(kVtDoorDock), g_vt_rope = live(kVtRopeHook);
+    g_vt_game = native_find_vtable("c_application_state_game");
+    if (const char* why = read_links()) {
+        swlog("vehicle logic: %s; off", why);
+        game_code_missing("the vehicle link partners (not the audited code)");
+        g_mode = kOff;
+        return true;
+    }
+    swlog("vehicle logic: loop layout from its code: vehicle flag +0x%x, body scene +0x%x, components +0x%x, tick arguments"
+          " +0x%x / +0x%x / +0x%x / +0x%x / +0x%x, tick slot +0x%x; partners: connector +0x%x, door dock +0x%x, rope hook +0x%x /"
+          " +0x%x%s", g_lay.veh_flag, g_lay.body_scene, g_lay.body_parts, g_lay.body_arg6, g_lay.body_arg10, g_lay.body_arg12,
+          g_lay.body_arg13, g_lay.body_arg14, g_lay.tick_slot, g_part.connector, g_part.dock, g_part.rope_a, g_part.rope_b,
+          g_train_peers ? "" : "; connector network peers not found (split trains off)");
+    if (g_train_enabled && !g_train_peers) {
+        swlog("train configuration: [trains] enabled, but the connector network slots weren't found in this build's code;"
+              " trains stay whole");
+        g_train_enabled = false;
+    }
     g_group_radios = GetPrivateProfileIntW(L"vehicle_logic", L"group_radios", 1, ini.c_str()) != 0;
     g_vt_radio = native_find_vtable("c_scene_vehicle_component_rx");
     // [multithreading] radio (the old hidden [vehicle_logic] radio_phase_parallel only when that key is missing)
@@ -4540,9 +4655,19 @@ bool install()
         g_cyc_per_ms = double(__rdtsc() - c0) / (double(q1.QuadPart - q0.QuadPart) * 1000.0 / double(fq.QuadPart));
         uint8_t* z33_stub = p;
         int64_t zr = reinterpret_cast<intptr_t>(z33_stub) - static_cast<intptr_t>(live(kZ33Patch) + 5);
-        if (!z33_site || memcmp(z33_site, kZ33Bytes, sizeof kZ33Bytes) != 0 || !g_body_pass || !g_water || !g_grow32 || zr < INT32_MIN ||
-            zr > INT32_MAX) {
-            swlog("zone 0x33: not the expected code (or out of jump range); its loop stays serial");
+        // its loop after the patched bytes: the audited loop with loop 0x32's vehicle flag, calling the body pass and the
+        // water sampling it stands in for (vehicle_loop::decode_zone33)
+        uintptr_t pass_call = 0, water_call = 0;
+        const char* z33_why = !z33_site || memcmp(z33_site, kZ33Bytes, sizeof kZ33Bytes) != 0 ? "its first instructions differ"
+                              : live(kZ33Body) != live(kZ33Patch) + sizeof kZ33Bytes ||
+                                      live(kZ33Done) - live(kZ33Body) != sizeof vehicle_loop::kZone33
+                                  ? "its loop isn't the audited loop's length"
+                                  : vehicle_loop::decode_zone33(reinterpret_cast<const uint8_t*>(live(kZ33Body)), sizeof vehicle_loop::kZone33,
+                                                                live(kZ33Body), g_lay, &pass_call, &water_call);
+        if (!z33_why && (pass_call != reinterpret_cast<uintptr_t>(g_body_pass) || water_call != reinterpret_cast<uintptr_t>(g_water)))
+            z33_why = "it calls other functions";
+        if (z33_why || !g_body_pass || !g_water || !g_grow32 || zr < INT32_MIN || zr > INT32_MAX) {
+            swlog("zone 0x33: not the expected code (%s, or out of jump range); its loop stays serial", z33_why ? z33_why : "missing calls");
             g_z33_mode = kOff;
         } else {
             p = make_z33_stub(p, live(kZ33Done), live(kZ33Body));

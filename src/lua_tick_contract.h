@@ -56,6 +56,14 @@ inline constexpr Build builds[] = {
         {0xaa220, 54, 0xcb676831ae056fabull},
         {0xaa090, 388, 0x3f895bd24cf0c238ull},
         {0x11f880, 696, 0x7cfcc838be06b64full}}},
+    {0x6b17ced0, 0x3ec950, 0xfe, 0xc389c4, {
+        {0x3ec950, 481, 0x63b5b7e538563aecull},
+        {0x184cc0, 128, 0x1413f89083098595ull},
+        {0x9e630, 153, 0xd33c228245fc39e7ull},
+        {0xbbb50, 197, 0xee356b8f996f7eeeull},
+        {0xbba90, 54, 0xcb676831ae056fabull},
+        {0xbb900, 388, 0xb9c55b0f4f4acda8ull},
+        {0x244280, 696, 0xbfd6c515133a8199ull}}},
     // new build rows go above this line
 };
 inline uint64_t hash(const uint8_t* bytes, size_t size) {

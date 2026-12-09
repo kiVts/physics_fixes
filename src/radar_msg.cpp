@@ -22,6 +22,7 @@ constexpr uintptr_t kFindVehicle = 0x140549fc0, kVehicleValid = 0x140546af0;
 size_t g_game_vehicles = 0;
 size_t game_vehicles() { return g_game_vehicles; }
 constexpr size_t kMsgVehicleId = 0x10, kVehicleBodies = 8, kBodyComponents = 0x3f0;
+size_t g_body_components = kBodyComponents; // read from the case's own code where it is found that way (read_case)
 constexpr size_t kCompCastSlot = 0x118, kRadarDef = 0x58, kDefType = 0xe70, kRadarFlag = 0x6d8;
 size_t g_def_type = kDefType; // the server's own, from its code (find_server_case)
 constexpr int kRadarType = 0x38;
@@ -80,7 +81,7 @@ void read_shape(uint8_t* bodies_ring, std::vector<uint64_t>& out)
     Ring bodies = ring_at(bodies_ring);
     out.push_back(reinterpret_cast<uint64_t>(bodies.data) ^ (uint64_t(bodies.count) << 48));
     for (uint32_t b = 0; b < bodies.count; b++) {
-        Ring comps = ring_at(ring_get(bodies, b) + kBodyComponents);
+        Ring comps = ring_at(ring_get(bodies, b) + g_body_components);
         out.push_back(reinterpret_cast<uint64_t>(comps.data));
         out.push_back(uint64_t(comps.cap) | uint64_t(comps.first) << 32);
         out.push_back(comps.count);
@@ -92,7 +93,7 @@ void read_components(uint8_t* bodies_ring, std::vector<uint8_t*>& out)
     out.clear();
     Ring bodies = ring_at(bodies_ring);
     for (uint32_t b = 0; b < bodies.count; b++) {
-        Ring comps = ring_at(ring_get(bodies, b) + kBodyComponents);
+        Ring comps = ring_at(ring_get(bodies, b) + g_body_components);
         if (comps.count && (comps.first >= comps.cap || comps.count > comps.cap)) {
             for (uint32_t c = 0; c < comps.count; c++) out.push_back(ring_get(comps, c));
         } else {
@@ -254,7 +255,7 @@ struct ServerCase {
     uint32_t* entry = nullptr; // the jump table entry
     int type = 0;              // its message number
     uintptr_t done = 0, find = 0, valid = 0;
-    uint32_t vehicles = 0, def_type = 0;
+    uint32_t vehicles = 0, def_type = 0, components = 0;
     uint8_t game_reg = 0; // 0xE9 = mov rcx, r13; 0xE1 = mov rcx, r12 (third byte of 4C 89 ModRM)
 };
 
@@ -292,10 +293,11 @@ bool read_case(uintptr_t t, uintptr_t fn, uintptr_t end, ServerCase* c)
     const uint8_t* we = w + 0xa0;
     const uint8_t* comps = nullptr;
     for (const uint8_t* q = w; q + 7 <= we; q++)
-        if (q[0] == 0x48 && q[1] == 0x8D && (q[2] & 0xC7) == 0x80 && u32_at(q + 3) == kBodyComponents) {
+        if (q[0] == 0x48 && q[1] == 0x8D && (q[2] & 0xC7) == 0x80 && u32_at(q + 3) >= 0x100 && u32_at(q + 3) < 0x1000) {
             if (comps) return false;
             comps = q;
         }
+    if (comps) c->components = u32_at(comps + 3);
     if (!comps || !find_once(w, we, {0xFF, 0x92, 0x18, 0x01, 0x00, 0x00}) || !find_once(w, we, {0x48, 0x8B, 0x48, 0x58}) ||
         !find_once(w, we, {0xC6, 0x80, 0xD8, 0x06, 0x00, 0x00, 0x01}))
         return false;
@@ -365,20 +367,20 @@ bool install()
     uintptr_t done = 0;
     uint8_t game_reg = 0xE9; // mov rcx, r13
     const bool server = dedicated_server();
-    if (server) {
+    if (server || game_build() >= kGameBuild_1_15_28) {
         const uintptr_t apply = game_live(kApplyMessages);
-        if (!apply) return false; // logged and counted: not ported to this server build
+        if (!apply) return false; // logged and counted: not ported to this build
         ServerCase c;
         if (!find_server_case(apply, &c)) {
-            game_code_missing("the radar case of the server's tick-message handler (not the expected code)");
+            game_code_missing("the radar case of the tick-message handler (not the expected code)");
             return false;
         }
-        g_game_vehicles = c.vehicles, g_def_type = c.def_type;
+        g_game_vehicles = c.vehicles, g_def_type = c.def_type, g_body_components = c.components;
         g_find = reinterpret_cast<Find_t>(c.find);
         g_valid = reinterpret_cast<Valid_t>(c.valid);
         entry = c.entry, done = c.done, game_reg = c.game_reg;
-        swlog("radar msgs: dedicated server: message 0x%x's case found in the server's own handler (vehicle table +0x%x, "
-              "definition type +0x%x)", c.type, c.vehicles, c.def_type);
+        swlog("radar msgs: message 0x%x's case found in the %s's own handler (vehicle table +0x%x, body components +0x%x, "
+              "definition type +0x%x)", c.type, server ? "server" : "game", c.vehicles, c.components, c.def_type);
     } else {
         g_game_vehicles = game_field("game", 0x16a48);
         if (!g_game_vehicles) {
@@ -396,7 +398,11 @@ bool install()
         }
         g_find = game_ptr<Find_t>(kFindVehicle);
         g_valid = game_ptr<Valid_t>(kVehicleValid);
-        done = reinterpret_cast<uintptr_t>(game_ptr(kCaseDone));
+        done = game_live_if_mapped(kCaseDone); // builds before 1.15.28 only (see above)
+        if (!done) {
+            game_code_missing("the radar case's done label");
+            return false;
+        }
     }
     uint8_t* stub = alloc_above(base, 4096);
     if (!stub || reinterpret_cast<uintptr_t>(stub) - base > 0xFFFFFF00ull) {

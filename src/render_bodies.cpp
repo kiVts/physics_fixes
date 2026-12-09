@@ -2,6 +2,7 @@
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
+#include "render_code.h"
 #include "sdk.h"
 
 #include <windows.h>
@@ -29,19 +30,30 @@ T rd(uintptr_t a)
     return *reinterpret_cast<const T*>(a);
 }
 
+size_t g_off_compound = 0x718, g_off_hidden = 0x1478, g_off_quads = 0x5d0, g_off_parts = 0x620;
+
+bool body_offsets_from_code()
+{
+    const uint8_t* fn = reinterpret_cast<const uint8_t*>(game_live(kBodyBuffers));
+    render_code::BodyBufferOffsets o;
+    if (!fn || !render_code::body_buffer_offsets(fn, &o)) return false;
+    g_off_compound = o.compound, g_off_hidden = o.hidden, g_off_quads = o.quads, g_off_parts = o.particles;
+    return true;
+}
+
 bool scan_raw(uintptr_t body, Scan* s)
 {
     __try {
         *s = Scan{};
-        s->eligible = rd<uintptr_t>(body + 0x718) != 0 && rd<uint8_t>(body + 0x1478) == 0;
+        s->eligible = rd<uintptr_t>(body + g_off_compound) != 0 && rd<uint8_t>(body + g_off_hidden) == 0;
         if (!s->eligible) return true;
-        uintptr_t q = body + 0x5d0;
+        uintptr_t q = body + g_off_quads;
         s->quad_count = rd<uint32_t>(q + 0x40);
         s->quad_cap = rd<uint32_t>(q + 0x30);
         uintptr_t data = rd<uintptr_t>(q + 0x38);
         for (uint32_t i = 0; i < s->quad_count && i < s->quad_cap; i++)
             if (rd<uint8_t>(data + uintptr_t(i) * 0x78 + 4)) s->quad_live++;
-        uintptr_t p = body + 0x620;
+        uintptr_t p = body + g_off_parts;
         s->part_count = rd<uint32_t>(p + 0x10);
         uintptr_t pdata = rd<uintptr_t>(p);
         uint32_t cap = rd<uint32_t>(p + 8), head = rd<uint32_t>(p + 0xc);
@@ -212,6 +224,10 @@ bool install()
     if (!GetPrivateProfileIntW(L"render", L"measure_body_buffers", 0, settings_ini())) {
         swlog("render bodies: measuring off in settings.ini");
         return true;
+    }
+    if (!body_offsets_from_code()) {
+        game_code_missing("render bodies: FUN_1404a0e80 isn't the expected code (body buffer offsets); measuring off");
+        return false;
     }
     if (!hook_game(kBodyBuffers, reinterpret_cast<void*>(&detour), reinterpret_cast<void**>(&g_orig))) {
         swlog("render bodies: hooking FUN_1404a0e80 FAILED");

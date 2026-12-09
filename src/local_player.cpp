@@ -1,4 +1,5 @@
 
+#include "game.h"
 #include "hooks.h"
 #include "log.h"
 #include "world.h"
@@ -7,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 const char* const kDistRingNames[kDistRings] = {"<0.5 km", "0.5-1 km", "1-2 km", "2+ km"};
 
@@ -20,7 +22,7 @@ int distance_ring(const double pos[3], const double player[3])
 namespace {
 
 constexpr uintptr_t kInputSender = 0x140863ea0;
-constexpr size_t kGameControlled = 0xcdab8, kControlledKind = 0, kControlledList = 0x90;
+constexpr size_t kGameControlled = 0xcdab8, kControlledKind = 0, kControlledList = 0x90; // original build
 constexpr size_t kCharCapsule = 0x478, kSceneRigid = 0xb8, kObjOrigin = 0x70, kCharPos = 0x68;
 constexpr ULONGLONG kStaleMs = 2000;
 
@@ -34,12 +36,13 @@ ULONGLONG g_seen = 0;
 std::atomic<const uint8_t*> g_tick_owner{nullptr};
 bool g_logged = false;
 std::atomic<const void*> g_game_state{nullptr};
+size_t g_controlled_off = 0;
 
 int read_character(const uint8_t* game, double pos[3], double own[3], const uint8_t*& ch)
 {
     __try {
         ch = nullptr;
-        const uint8_t* c = *reinterpret_cast<const uint8_t* const*>(game + kGameControlled);
+        const uint8_t* c = *reinterpret_cast<const uint8_t* const*>(game + g_controlled_off);
         if (!c || *reinterpret_cast<const int*>(c + kControlledKind) != 4) return 0;
         const uint8_t* const* list = *reinterpret_cast<const uint8_t* const* const*>(c + kControlledList);
         ch = list ? list[0] : nullptr;
@@ -79,8 +82,38 @@ void __fastcall sender_detour(void* game, int64_t a2, void* a3)
     }
 }
 
+size_t controlled_offset(const uint8_t* f)
+{
+    static constexpr uint8_t kHead[3] = {0x48, 0x8B, 0x81};
+    static constexpr uint8_t kTest[6] = {0x45, 0x33, 0xF6, 0x48, 0x85, 0xC0};
+    static constexpr uint8_t kKind[11] = {0x83, 0x38, 0x04, 0x75, 0x00, 0x48, 0x8B, 0x98, 0x90, 0x00, 0x00};
+    size_t found = 0;
+    __try {
+        for (int i = 0; i < 0x100; i++) {
+            const uint8_t* p = f + i;
+            if (memcmp(p, kHead, 3) || memcmp(p + 7, kTest, 6) || p[13] != 0x74 || memcmp(p + 15, kKind, 4) ||
+                memcmp(p + 20, kKind + 5, 6))
+                continue;
+            uint32_t d;
+            memcpy(&d, p + 3, 4);
+            if (d < 0x80000 || d > 0x100000 || (found && found != d)) return 0;
+            found = d;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return found;
+}
+
 bool install()
 {
+    const auto* f = reinterpret_cast<const uint8_t*>(game_live(kInputSender));
+    if (!f) return false;
+    g_controlled_off = controlled_offset(f);
+    if (!g_controlled_off) {
+        game_code_missing("the local input sender's controlled-object test (local player)");
+        return false;
+    }
     if (!hook_game(kInputSender, reinterpret_cast<void*>(&sender_detour), reinterpret_cast<void**>(&g_orig))) return false;
     swlog("local player: on (your character's position for the \"by distance\" lines)");
     return true;

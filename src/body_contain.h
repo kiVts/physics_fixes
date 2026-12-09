@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <vector>
 
@@ -112,6 +113,58 @@ uint64_t run(const std::vector<Body>& bodies, Grid& grid, Test&& test, Take&& ta
         for (uint32_t bi : grid.query(a.point)) try_b(bi);
     }
     return tests;
+}
+
+struct Fields {
+    size_t id = 0x400, rigid = 0x718, shape = 0x738, ring = 0xf80, res = 0x14b8;
+};
+
+// The one place in [b, e) where pat (0x100: any byte) matches, or nullptr; its 4-byte wildcard runs in order into out.
+template <size_t N> const uint8_t* find_fields(const uint8_t* b, const uint8_t* e, const uint16_t (&pat)[N], uint32_t* out)
+{
+    const uint8_t* hit = nullptr;
+    for (const uint8_t* q = b; q + N <= e; q++) {
+        size_t i = 0;
+        while (i < N && (pat[i] == 0x100 || q[i] == pat[i])) i++;
+        if (i < N) continue;
+        if (hit) return nullptr;
+        hit = q;
+    }
+    if (!hit) return nullptr;
+    for (size_t i = 0, k = 0; i < N; i++)
+        if (pat[i] == 0x100 && (i == 0 || pat[i - 1] != 0x100)) memcpy(&out[k++], hit + i, 4);
+    return hit;
+}
+
+// The body fields the game's loop in [b, e) (its run site up to the loop's end) reads and writes, each one seen in every
+// place the loop uses it. False: not the known loop.
+inline bool read_fields(const uint8_t* b, const uint8_t* e, Fields& f)
+{
+    constexpr uint16_t W = 0x100;
+    const uint16_t clear[] = {0x48, 0xC7, 0x86, W, W, W, W, 0, 0, 0, 0};    // mov qword [rsi+RES], 0
+    const uint16_t ids[] = {0x8B, 0x87, W, W, W, W, 0x3B, 0x86, W, W, W, W}; // mov eax,[rdi+ID]; cmp eax,[rsi+ID]
+    const uint16_t test[] = {0x48, 0x8D, 0x8F, W, W, W, W, 0x48, 0x8B, 0x96, W, W, W, W, 0x48, 0x83, 0xC2, 0x78};
+    const uint16_t cell[] = {0x8B, 0x87, W, W, W, W, 0x03, 0x45, 0x84, 0x33, 0xD2, 0xF7, 0xB7, W, W, W, W, 0x48, 0x8B, 0x87,
+                             W, W, W, W, 0x48, 0x8B, 0x0C, 0xD0, 0x48, 0x89, 0x8E, W, W, W, W};
+    const uint16_t value[] = {0xF3, 0x0F, 0x11, 0x86, W, W, W, W};                         // movss [rsi+RES+8], xmm0
+    const uint16_t rigid2[] = {0x48, 0x8B, 0x8F, W, W, W, W, 0x48, 0x8B, 0x86, W, W, W, W}; // both bodies' rigids
+    const uint16_t vel[] = {0xF3, 0x0F, 0x11, 0xBE, W, W, W, W, 0xF3, 0x0F, 0x11, 0xB6, W, W, W, W,
+                            0xF3, 0x0F, 0x11, 0xA6, W, W, W, W}; // the velocity at RES+0xc..
+    const uint16_t best[] = {0x44, 0x8B, 0xA7, W, W, W, W}; // best = b's id
+    uint32_t c[1], i[2], t[2], l[4], v[1], r[2], w[3], s[1];
+    if (!find_fields(b, e, clear, c) || !find_fields(b, e, ids, i) || !find_fields(b, e, test, t) || !find_fields(b, e, cell, l) ||
+        !find_fields(b, e, value, v) || !find_fields(b, e, rigid2, r) || !find_fields(b, e, vel, w) || !find_fields(b, e, best, s))
+        return false;
+    const uint32_t res = c[0];
+    // the shape is named once (the lea): it sits 0x20 after the rigid pointer on every build checked, so a shape that moved on
+    // its own is refused rather than guessed
+    if (i[0] != i[1] || s[0] != i[0] || r[0] != t[1] || r[1] != t[1] || t[0] != t[1] + 0x20 || l[0] != l[2] + 0xc || l[1] != l[2] + 8 || l[3] != res ||
+        v[0] != res + 8 || w[0] != res + 0xc || w[1] != res + 0x10 || w[2] != res + 0x14)
+        return false;
+    for (uint32_t x : {res, i[0], t[0], t[1], l[2]})
+        if (x < 0x100 || x > 0x4000) return false;
+    f.res = res, f.id = i[0], f.shape = t[0], f.rigid = t[1], f.ring = l[2];
+    return true;
 }
 
 } // namespace body_contain

@@ -106,6 +106,19 @@ bool match(const uint8_t* p)
     return true;
 }
 
+constexpr int kFirstSlot = 119, kLastSlot = 127;
+const uint8_t* server_countdown()
+{
+    const uint8_t* found = nullptr;
+    for (int slot = kFirstSlot; slot <= kLastSlot; slot++) {
+        auto* f = reinterpret_cast<const uint8_t*>(bullet_rtti::slot_of("c_scene_vehicle_component_extended_base", slot));
+        if (!f || f == found || !match(f)) continue;
+        if (found) return nullptr;
+        found = f;
+    }
+    return found;
+}
+
 bool install()
 {
     g_mode = static_cast<int>(GetPrivateProfileIntW(L"logic_counters", L"mode", 0, settings_ini()));
@@ -114,10 +127,9 @@ bool install()
         return true;
     }
     const bool server = dedicated_server();
-    auto* p = server ? reinterpret_cast<const uint8_t*>(bullet_rtti::slot_of("c_scene_vehicle_component_extended_base", 125))
-                     : game_ptr<const uint8_t*>(kCountdown);
+    auto* p = server ? server_countdown() : game_ptr<const uint8_t*>(kCountdown);
     if (server && !p) {
-        game_code_missing("c_scene_vehicle_component_extended_base's vtable slot 125 (logic-node countdowns)");
+        game_code_missing("c_scene_vehicle_component_extended_base's logic-node countdown slot (one of 119..127, by its code)");
         return false;
     }
     if (!p || !match(p)) {

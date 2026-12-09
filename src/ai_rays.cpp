@@ -225,7 +225,6 @@ bool write_code(void* at, const void* bytes, size_t n)
     return true;
 }
 
-// The vehicle id offset from "mov ecx|edx, [rbx+disp32]" (8B 8B / 8B 93) within 0x80 bytes after the call.
 uint32_t id_offset_after(const uint8_t* ret)
 {
     for (int i = 0; i < 0x80; i++)

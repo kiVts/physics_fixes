@@ -32,10 +32,21 @@ constexpr uintptr_t kSetThreadName = 0x14017cca0;
 constexpr uintptr_t kFree = 0x1409b2d50;         // the game's _aligned_free
 constexpr uintptr_t kResize = 0x1408de0b0;       // ring resize (ring, new capacity): copies, resets head
 constexpr uintptr_t kHullTaskVftable = 0x140b3ff28;
-constexpr uintptr_t kLockSite = 0x14048c99d, kLockResume = 0x14048c9a4;
-constexpr uintptr_t kUnlockSite = 0x14048caa1, kUnlockResume = 0x14048caaf;
-constexpr uint8_t kLockBytes[] = {0x8B, 0x4B, 0x10, 0x44, 0x8B, 0x43, 0x08};
-constexpr uint8_t kUnlockBytes[] = {0xF2, 0x41, 0x0F, 0x11, 0x40, 0x18, 0xEB, 0x06};
+// The ring push's two patch sites, found from the code on every build (find_ring_push): the lock replaces the ring's
+// count / capacity reads (whole instructions, followed by "cmp ecx, r8d; jne"), the unlock the entry's last store and
+// the short jmp over the grow path's reload after it. One row per shape of that code.
+struct RingPush {
+    uint8_t lock[12];
+    size_t lock_len, lock_cmp_len; // replaced bytes; with the "cmp ecx, r8d; jne" that must follow them
+    uint8_t unlock[8];             // the store (6 bytes) and the jmp rel8 (2): all 8 replaced
+    const char* builds;
+};
+constexpr RingPush kRingPushes[] = {
+    {{0x8B, 0x4B, 0x10, 0x44, 0x8B, 0x43, 0x08, 0x41, 0x3B, 0xC8, 0x75}, 7, 11,
+     {0xF2, 0x41, 0x0F, 0x11, 0x40, 0x18, 0xEB, 0x06}, "0x6a9a9e20 .. 0x6b0b0b98, server 0x6afb8253 .. 0x6b0b0094"},
+    {{0x41, 0x8B, 0x4E, 0x10, 0x45, 0x8B, 0x46, 0x08, 0x41, 0x3B, 0xC8, 0x75}, 8, 12,
+     {0xF3, 0x41, 0x0F, 0x11, 0x40, 0x28, 0xEB, 0x03}, "0x6b17ced0, server 0x6b17cf52"},
+};
 constexpr uintptr_t kRingFreeJump = 0x14048a817;
 constexpr uint8_t kRingFreeBytes[] = {0x74, 0x1A};
 
@@ -401,17 +412,19 @@ bool patch_jump(uintptr_t site, const uint8_t* stub, size_t len)
 
 // Lock byte at mem + 0; lock stub at mem + 64, unlock stub at mem + 128. No calls, no registers or flags changed
 // beyond what the replaced code and the instruction after it set (the next instruction at both sites writes the flags).
-// Dedicated server: the ring push in the server's own hull pass. The unlock bytes (the entry's last store, then the
-// jmp over the grow path's reload) once in .text; the lock bytes followed by "cmp ecx, r8d; jne" once in the 0x200
-// bytes before them.
-bool find_server_ring_push(uintptr_t* lock_site, uintptr_t* unlock_site)
+// The ring push in the hull pass (client and dedicated server alike): the unlock bytes (the entry's last store, then
+// the jmp over the grow path's reload) once in .text; the lock bytes followed by "cmp ecx, r8d; jne" once in the 0x200
+// bytes before them, in the same function fragment. No branch enters or leaves the range between them (checked with
+// tools on every build listed in kRingPushes); its resume points: after the lock bytes, the jmp's target.
+bool find_ring_push(const RingPush& rp, uintptr_t* lock_site, uintptr_t* unlock_site)
 {
-    const uintptr_t u = native_find_pattern("F2 41 0F 11 40 18 EB 06");
+    char pat[8 * 3 + 1] = {};
+    for (size_t i = 0; i < sizeof rp.unlock; i++) snprintf(pat + 3 * i, 4, i + 1 < sizeof rp.unlock ? "%02X " : "%02X", rp.unlock[i]);
+    const uintptr_t u = native_find_pattern(pat);
     if (!u) return false;
-    static const uint8_t lock_cmp[] = {0x8B, 0x4B, 0x10, 0x44, 0x8B, 0x43, 0x08, 0x41, 0x3B, 0xC8, 0x75};
     const uint8_t* hit = nullptr;
     for (const uint8_t* q = reinterpret_cast<const uint8_t*>(u - 0x200); q < reinterpret_cast<const uint8_t*>(u); q++)
-        if (!memcmp(q, lock_cmp, sizeof lock_cmp)) {
+        if (!memcmp(q, rp.lock, rp.lock_cmp_len)) {
             if (hit) return false;
             hit = q;
         }
@@ -424,23 +437,16 @@ bool find_server_ring_push(uintptr_t* lock_site, uintptr_t* unlock_site)
 
 bool patch_ring_lock()
 {
-    uintptr_t lock_site = 0, unlock_site = 0, lock_resume = 0, unlock_resume = 0;
-    if (dedicated_server()) {
-        if (!find_server_ring_push(&lock_site, &unlock_site)) {
-            game_code_missing("the hull pass's water-flow ring push on the server (not the expected code)");
-            return false;
-        }
-        lock_resume = lock_site + sizeof kLockBytes;
-        unlock_resume = unlock_site + sizeof kUnlockBytes + static_cast<int8_t>(kUnlockBytes[7]); // the jmp's target
-    } else {
-        lock_site = live(kLockSite), unlock_site = live(kUnlockSite), lock_resume = live(kLockResume), unlock_resume = live(kUnlockResume);
-    }
-    if (!lock_site || !unlock_site || !lock_resume || !unlock_resume) return false;
-    if (memcmp(reinterpret_cast<const void*>(lock_site), kLockBytes, sizeof kLockBytes) != 0 ||
-        memcmp(reinterpret_cast<const void*>(unlock_site), kUnlockBytes, sizeof kUnlockBytes) != 0) {
-        swlog("hull tasks: FUN_14048ad30 differs from the expected build at the ring push; off");
+    uintptr_t lock_site = 0, unlock_site = 0;
+    const RingPush* rp = nullptr;
+    for (const RingPush& r : kRingPushes)
+        if (!rp && find_ring_push(r, &lock_site, &unlock_site)) rp = &r;
+    if (!rp) {
+        game_code_missing("the hull pass's water-flow ring push (not the expected code)");
         return false;
     }
+    const uintptr_t lock_resume = lock_site + rp->lock_len;
+    const uintptr_t unlock_resume = unlock_site + sizeof rp->unlock + static_cast<int8_t>(rp->unlock[7]); // the jmp's target
     uint8_t* mem = alloc_near(lock_site, 4096);
     if (!mem) {
         swlog("hull tasks: no memory near the game for the ring lock; off");
@@ -449,7 +455,7 @@ bool patch_ring_lock()
     uint8_t* lockb = mem;
     uint8_t* a = mem + 64;
     {
-        uint8_t c[] = {
+        const uint8_t spin[] = {
             0x50,                               // push rax
             0xB0, 0x01,                         // spin: mov al, 1
             0x86, 0x05, 0, 0, 0, 0,             // xchg [rip + lock], al
@@ -458,30 +464,31 @@ bool patch_ring_lock()
             0xF3, 0x90,                         // pause
             0xEB, 0xF2,                         // jmp spin
             0x58,                               // got: pop rax
-            0x8B, 0x4B, 0x10,                   // mov ecx, [rbx + 0x10]   (replaced)
-            0x44, 0x8B, 0x43, 0x08,             // mov r8d, [rbx + 8]      (replaced)
-            0xFF, 0x25, 0, 0, 0, 0,             // jmp [rip]
-            0, 0, 0, 0, 0, 0, 0, 0,
         };
-        memcpy(a, c, sizeof c);
+        static const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0}; // jmp [rip] -> lock_resume
+        size_t n = 0;
+        memcpy(a, spin, sizeof spin), n += sizeof spin;
+        memcpy(a + n, rp->lock, rp->lock_len), n += rp->lock_len; // the ring's count / capacity reads (replaced)
+        memcpy(a + n, jmp, sizeof jmp), n += sizeof jmp;
         put32(a + 5, rip_rel(a + 3, 6, lockb));
-        put64(a + 31, lock_resume);
+        put64(a + n, lock_resume);
     }
     uint8_t* b = mem + 128;
     {
         uint8_t c[] = {
-            0xF2, 0x41, 0x0F, 0x11, 0x40, 0x18,
+            0, 0, 0, 0, 0, 0,                   // the entry's last store (replaced)
             0xC6, 0x05, 0, 0, 0, 0, 0x00,       // mov byte [rip + lock], 0
             0xFF, 0x25, 0, 0, 0, 0,             // jmp [rip]
-            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,             // the replaced jmp's target
         };
+        memcpy(c, rp->unlock, 6);
         memcpy(b, c, sizeof c);
         put32(b + 8, rip_rel(b + 6, 7, lockb));
         put64(b + 19, unlock_resume);
     }
     FlushInstructionCache(GetCurrentProcess(), mem, 4096);
     // unlock first: it only clears a byte nobody has set yet
-    if (!patch_jump(unlock_site, b, sizeof kUnlockBytes) || !patch_jump(lock_site, a, sizeof kLockBytes)) {
+    if (!patch_jump(unlock_site, b, sizeof rp->unlock) || !patch_jump(lock_site, a, rp->lock_len)) {
         swlog("hull tasks: ring lock patch FAILED");
         return false;
     }

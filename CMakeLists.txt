@@ -17,6 +17,8 @@ FetchContent_Declare(libdeflate GIT_REPOSITORY https://github.com/ebiggers/libde
 FetchContent_MakeAvailable(libdeflate)
 
 swml_add_mod(physics_fixes SOURCES
+  src/editbox_font.cpp
+  src/mod_sounds.cpp
   src/fast_format.cpp
   src/mp_desync.cpp
   src/connector_log.cpp
@@ -51,6 +53,14 @@ swml_add_mod(physics_fixes SOURCES
   src/lua_gate.cpp
   src/sound_profiler.cpp
   src/seabed_query.cpp
+  src/overlay_cells.cpp
+  src/code_range_list.cpp
+  src/vehicle_damaged.cpp
+  src/breach_skip.cpp
+  src/overlay_pool.cpp
+  src/area_damage.cpp
+  src/breach_flow.cpp
+  src/script_events.cpp
   src/render_refs.cpp
   src/rain_ray.cpp
   src/phys_pool.cpp
@@ -80,6 +90,7 @@ swml_add_mod(physics_fixes SOURCES
   src/ai_rays.cpp
   src/fallen_trees.cpp
   src/server_event_ring.cpp
+  src/explosion_body.cpp
   src/addon_api.cpp
 )
 target_include_directories(physics_fixes PRIVATE src)

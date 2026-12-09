@@ -3,6 +3,8 @@
 
 #include "game.h"
 #include "join_wait.h"
+#include "render_mt_spin.h"
+#include "render_code.h"
 #include "hooks.h"
 #include "log.h"
 #include "mt_settings.h"
@@ -25,6 +27,7 @@
 #include <vector>
 
 bool rp_install_mesh_refs();
+bool scratch_free_hook(uintptr_t* detour, uintptr_t* next); // render_scratch.cpp: its _aligned_free hook, if made
 
 namespace {
 
@@ -36,7 +39,7 @@ constexpr uintptr_t kConstXmm10 = 0x140baf8f0, kConstXmm11 = 0x140bb0984;
 constexpr uintptr_t kAlignedMalloc = 0x1409b2d6c, kAlignedRealloc = 0x1409b2dec;
 constexpr uintptr_t kRenderPrep = 0x1406bb400, kGroupCheck = 0x140546af0, kGameFree = 0x1409b2d50, kEventResize = 0x1408de0b0;
 constexpr size_t kRbpFromRsp = 0x120;                            // lea rbp,[rsp-0x8838] before sub rsp,0x8958
-constexpr size_t kFrameSize = 0x8958 + 0x40 + 8 + 15 * 8;          // locals, 8 pushes, return address, 15 arguments
+size_t g_frame_size = 0x8958 + 0x40 + 8 + 15 * 8;
 constexpr size_t kListBytes = 0x988;
 constexpr size_t kEventSlot = 0x38;
 constexpr size_t kCallRoom = 256 * 1024;                           // stack below the copied frame for the loop's calls
@@ -452,7 +455,7 @@ extern "C" Participant* __fastcall rp_exit_participant() { return tl_p; }
 // --- running one participant ------------------------------------------------------------------------------------
 uint64_t rebase(uint64_t v, intptr_t delta, const Participant* p)
 {
-    if (v - g_lo < kFrameSize) return v + delta;
+    if (v - g_lo < g_frame_size) return v + delta;
     if (v - g_list < kListBytes) return reinterpret_cast<uintptr_t>(p->list) + (v - g_list);
     if (v == g_evq) return reinterpret_cast<uintptr_t>(&p->ev);
     return v;
@@ -480,12 +483,12 @@ __declspec(noinline) void run_participant(Participant* p)
 {
     uint64_t t0 = __rdtsc();
     p->start_delay = t0 - g_go_tsc.load(std::memory_order_relaxed);
-    uint8_t* raw = static_cast<uint8_t*>(_alloca(kCallRoom + kFrameSize + 64));
+    uint8_t* raw = static_cast<uint8_t*>(_alloca(kCallRoom + g_frame_size + 64));
     uintptr_t clo = (reinterpret_cast<uintptr_t>(raw) + kCallRoom + 15) & ~uintptr_t(15);
     intptr_t delta = static_cast<intptr_t>(clo) - static_cast<intptr_t>(g_lo);
-    memcpy(reinterpret_cast<void*>(clo), reinterpret_cast<const void*>(g_lo), kFrameSize);
+    memcpy(reinterpret_cast<void*>(clo), reinterpret_cast<const void*>(g_lo), g_frame_size);
     uint64_t* q = reinterpret_cast<uint64_t*>(clo);
-    for (size_t i = 0; i < kFrameSize / 8; i++) q[i] = rebase(q[i], delta, p);
+    for (size_t i = 0; i < g_frame_size / 8; i++) q[i] = rebase(q[i], delta, p);
     Ctx c = g_main;
     for (int r = 0; r < 16; r++) c.gpr[r] = rebase(g_main.gpr[r], delta, p);
     p->clone = &c;
@@ -511,6 +514,7 @@ DWORD WINAPI worker_main(void* arg)
 {
     Participant* p = static_cast<Participant*>(arg);
     uint64_t seen = 0, seen_wake = 0;
+    render_mt::SpinPolicy policy; // no spinning while wakes keep bringing no loop (render_mt_spin.h)
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(g_mu);
@@ -519,14 +523,20 @@ DWORD WINAPI worker_main(void* arg)
         }
         // Waiting for the loop: pure spin for 50 us, then give the core to any ready thread (the physics pool runs at
         // the same time) between checks instead of holding it for up to kSpinMs.
-        uint64_t start = __rdtsc(), deadline = start + kSpinMs * g_tsc_per_ms, hot = start + g_tsc_per_ms / 20;
-        while (g_gen.load(std::memory_order_acquire) == seen) {
-            uint64_t now = __rdtsc();
-            if (now >= deadline) break;
-            if (now < hot) _mm_pause();
-            else SwitchToThread();
+        if (g_gen.load(std::memory_order_acquire) == seen && policy.spin()) {
+            uint64_t start = __rdtsc(), deadline = start + kSpinMs * g_tsc_per_ms, hot = start + g_tsc_per_ms / 20;
+            while (g_gen.load(std::memory_order_acquire) == seen) {
+                uint64_t now = __rdtsc();
+                if (now >= deadline) break;
+                if (now < hot) _mm_pause();
+                else SwitchToThread();
+            }
         }
-        if (g_gen.load(std::memory_order_acquire) == seen) continue; // no loop this time: sleep again
+        if (g_gen.load(std::memory_order_acquire) == seen) { // no loop this time: sleep again
+            policy.no_loop();
+            continue;
+        }
+        policy.loop();
         seen = g_gen.load();
         // Too late for this run (the update thread already drew this participant's vehicles): nothing to do.
         uint64_t expected = run_state(seen, kPending);
@@ -683,7 +693,7 @@ extern "C" int __fastcall rp_run(Ctx* c)
     g_list = c->gpr[R13];
     bool ok = c->gpr[RBP] == g_lo + kRbpFromRsp;
     if (ok) g_evq = *reinterpret_cast<const uint64_t*>(c->gpr[RBP] + kEventSlot);
-    ok = ok && g_list && g_evq && !(g_evq - g_lo < kFrameSize);
+    ok = ok && g_list && g_evq && !(g_evq - g_lo < g_frame_size);
     if (!ok) {
         if (!g_frame_bad_logged) {
             g_frame_bad_logged = true;
@@ -698,7 +708,7 @@ extern "C" int __fastcall rp_run(Ctx* c)
     // the update thread runs participant 0 on its own stack: the copied frame plus room for the loop's calls
     ULONG_PTR stack_lo = 0, stack_hi = 0;
     GetCurrentThreadStackLimits(&stack_lo, &stack_hi);
-    if (reinterpret_cast<uintptr_t>(_AddressOfReturnAddress()) - stack_lo < kCallRoom + kFrameSize + 128 * 1024) {
+    if (reinterpret_cast<uintptr_t>(_AddressOfReturnAddress()) - stack_lo < kCallRoom + g_frame_size + 128 * 1024) {
         if (!g_frame_bad_logged) {
             g_frame_bad_logged = true;
             swlog("render prep loop: only %llu KB of stack left on the update thread; running the original loop",
@@ -908,7 +918,7 @@ uint8_t* make_exit_stub(Asm& a)
     a.b({0xFF, 0xD0});                                // call rax
     a.b({0x48, 0x83, 0xC4, 0x20});                    // add rsp, 0x20
     a.b({0x48, 0x85, 0xC0});                          // test rax, rax
-    a.b({0x74, 0x0F});                                // jz normal (+15)
+    a.b({0x74, 0x0F});
     a.b({0x48, 0x89, 0xC1});                          // mov rcx, rax
     a.mov_rax(reinterpret_cast<uint64_t>(g_switch_out)); // 10 bytes
     a.b({0xFF, 0xE0});                                // jmp rax
@@ -1015,8 +1025,15 @@ bool setup_heaps(const std::wstring& ini, bool prep, bool own_free = false)
     if (g_upd_pool && (!g_nheaps || g_heaps[g_nheaps - 1] != kPoolMarker)) g_heaps[g_nheaps++] = kPoolMarker;
     bool ok = hook_game(kAlignedMalloc, reinterpret_cast<void*>(&amalloc_detour), reinterpret_cast<void**>(&g_amalloc_orig)) &&
               hook_game(kAlignedRealloc, reinterpret_cast<void*>(&arealloc_detour), reinterpret_cast<void**>(&g_arealloc_orig));
-    if (ok && (own_free || !GetPrivateProfileIntW(L"render", L"scratch_buffers", 1, ini.c_str()))) {
-        // render_scratch.cpp doesn't hook _aligned_free (scratch_buffers=0, or a dedicated server): do it here
+    // render_scratch.cpp installs before this file (link order) and hooks _aligned_free only when it runs; it stays off on
+    // some builds (1.15.28 changed its call sites) or when its sites don't match: then the private heaps' blocks must
+    // still come back through our own free hook, never the CRT's
+    uintptr_t scratch_detour = 0, scratch_next = 0;
+    const bool scratch_frees = GetPrivateProfileIntW(L"render", L"scratch_buffers", 1, ini.c_str()) != 0 &&
+                               scratch_free_hook(&scratch_detour, &scratch_next);
+    if (ok && (own_free || !scratch_frees)) {
+        // render_scratch.cpp doesn't hook _aligned_free (scratch_buffers=0, off on this build, or a dedicated server):
+        // do it here
         ok = hook_game(kGameFree, reinterpret_cast<void*>(&afree_detour), reinterpret_cast<void**>(&g_afree_orig));
         if (ok) rp_free_hook_live();
     }
@@ -1051,6 +1068,15 @@ bool setup_heaps(const std::wstring& ini, bool prep, bool own_free = false)
     return prep;
 }
 
+bool frame_from_prologue()
+{
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(live(kRenderPrep));
+    uint32_t locals = 0;
+    if (!p || !render_code::frame_locals(p, kRbpFromRsp, &locals)) return false;
+    g_frame_size = size_t(locals) + 0x40 + 8 + 15 * 8;
+    return true;
+}
+
 bool install()
 {
     std::wstring ini = settings_ini();
@@ -1062,6 +1088,12 @@ bool install()
         setup_heaps(ini, false);
         swlog("render prep loop: off (multithreaded rendering off, or [render] parallel_prep=off)");
         return true;
+    }
+    if (!frame_from_prologue()) {
+        g_mode = kOff;
+        setup_heaps(ini, false);
+        game_code_missing("render prep: FUN_1406bb400's frame prologue isn't the expected code");
+        return false;
     }
     int threads = static_cast<int>(GetPrivateProfileIntW(L"render", L"prep_threads", 0, ini.c_str()));
     if (threads <= 0) threads = std::min(6, std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 2));

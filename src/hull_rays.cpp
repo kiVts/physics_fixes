@@ -149,10 +149,12 @@ DWORD WINAPI log_loop(void*)
     }
 }
 
+bool settings_on() { return mt_area(L"physics") && GetPrivateProfileIntW(L"hull_rays", L"defer", 1, settings_ini()) != 0; }
+
 bool install()
 {
     std::wstring ini = settings_ini();
-    if (!hull_rays_enabled()) {
+    if (!settings_on()) {
         swlog("hull rays: off ([hull_rays] defer=0 or multithreaded physics off)");
         return true;
     }
@@ -184,10 +186,7 @@ HookRegistrar reg{{"hull rays", /*needs_known_build=*/true, &install}};
 
 } // namespace
 
-bool hull_rays_enabled()
-{
-    return mt_area(L"physics") && GetPrivateProfileIntW(L"hull_rays", L"defer", 1, settings_ini()) != 0;
-}
+bool hull_rays_enabled() { return settings_on(); }
 
 void hull_rays_join(HullJoin site)
 {

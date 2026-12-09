@@ -17,7 +17,10 @@ constexpr uint8_t kRunBytes[7] = {0x45, 0x33, 0xD2, 0x44, 0x89, 0x55, 0x90};    
 constexpr uint8_t kExitBytes[8] = {0x48, 0x8B, 0x7D, 0xB8, 0x4C, 0x8B, 0x75, 0x98}; // mov rdi,[rbp-0x48]; mov r14,[rbp-0x68]
 constexpr int kCheckEvery = 64;
 constexpr uintptr_t kVehicleFn = 0x140549240; // the function holding the loop (dedicated server: find_server_sites)
-size_t g_res = 0x14b8;
+// The vehicle body's fields as the loop reads them (body_contain::read_fields).
+using body_contain::Fields;
+Fields g_f;
+size_t& g_res = g_f.res;
 
 using Test_t = char(__fastcall*)(const uint8_t* shape, const double* point, float* value, uint32_t* cell);
 Test_t g_test = nullptr;
@@ -38,7 +41,7 @@ uint64_t g_calls = 0;
 
 // stats (update / render thread: one at a time)
 uint64_t g_ticks = 0, g_body_sum = 0, g_tests = 0, g_cycles = 0, g_checks_ok = 0, g_value_moved = 0, g_data_moved = 0;
-std::vector<body_contain::Body> g_fresh; // self-check: the bodies re-read after the game's loop
+std::vector<body_contain::Body> g_fresh;
 body_contain::Grid g_fresh_grid;
 DWORD g_last_log = 0;
 
@@ -47,8 +50,8 @@ template <typename T> void wr(void* p, size_t off, T v) { memcpy(static_cast<uin
 
 void velocity(const uint8_t* a, const uint8_t* b, float out[3])
 {
-    const uint8_t* rc = rd<const uint8_t*>(b, 0x718);
-    const uint8_t* ra = rd<const uint8_t*>(a, 0x718);
+    const uint8_t* rc = rd<const uint8_t*>(b, g_f.rigid);
+    const uint8_t* ra = rd<const uint8_t*>(a, g_f.rigid);
     float dz = static_cast<float>(rd<double>(rc, 0x88) - rd<double>(ra, 0x88));
     float dy = static_cast<float>(rd<double>(rc, 0x80) - rd<double>(ra, 0x80));
     float dx = static_cast<float>(rd<double>(rc, 0x78) - rd<double>(ra, 0x78));
@@ -67,9 +70,9 @@ void velocity(const uint8_t* a, const uint8_t* b, float out[3])
 
 uint64_t cell_entry(const uint8_t* b, uint32_t cell)
 {
-    uint32_t cap = rd<uint32_t>(b, 0xf88);
-    uint32_t idx = (rd<uint32_t>(b, 0xf8c) + cell) % cap;
-    return rd<uint64_t>(rd<const uint8_t*>(b, 0xf80), size_t(idx) * 8);
+    uint32_t cap = rd<uint32_t>(b, g_f.ring + 8);
+    uint32_t idx = (rd<uint32_t>(b, g_f.ring + 0xc) + cell) % cap;
+    return rd<uint64_t>(rd<const uint8_t*>(b, g_f.ring), size_t(idx) * 8);
 }
 
 bool eligible(const uint8_t* entry)
@@ -97,13 +100,13 @@ bool collect(const uint8_t* sim, std::vector<body_contain::Body>& out)
         for (uint32_t j = 0; j < rn; j++) {
             const uint8_t* b = data[(rhead + j) % rcap];
             if (!b) return false;
-            const uint8_t* rigid = rd<const uint8_t*>(b, 0x718);
+            const uint8_t* rigid = rd<const uint8_t*>(b, g_f.rigid);
             if (!rigid) return false; // the game would pass a bad pointer here; leave it to the game
             body_contain::Body x{};
             x.p = b;
-            x.id = rd<uint32_t>(b, 0x400);
+            x.id = rd<uint32_t>(b, g_f.id);
             for (int k = 0; k < 3; k++) x.point[k] = rd<double>(rigid, 0x78 + 8 * k);
-            const uint8_t* q = b + 0x738;
+            const uint8_t* q = b + g_f.shape;
             double l0 = rd<double>(q, 0x148), l1 = rd<double>(q, 0x150), l2 = rd<double>(q, 0x158);
             for (int k = 0; k < 3; k++)
                 x.centre[k] = l0 * rd<double>(q, 0x508 + 8 * k) + l1 * rd<double>(q, 0x528 + 8 * k) + l2 * rd<double>(q, 0x548 + 8 * k) +
@@ -143,7 +146,7 @@ int run_impl(uint8_t* sim)
     auto test = [&](uint32_t bi, uint32_t ai, float* value, uint32_t* cell) {
         const uint8_t* b = static_cast<const uint8_t*>(g_bodies[bi].p);
         const uint8_t* a = static_cast<const uint8_t*>(g_bodies[ai].p);
-        return g_test(b + 0x738, reinterpret_cast<const double*>(rd<const uint8_t*>(a, 0x718) + 0x78), value, cell) != 0;
+        return g_test(b + g_f.shape, reinterpret_cast<const double*>(rd<const uint8_t*>(a, g_f.rigid) + 0x78), value, cell) != 0;
     };
     uint64_t tests;
     if (check) {
@@ -202,7 +205,7 @@ Answer eval_one(const std::vector<body_contain::Body>& v, body_contain::Grid* gr
         const uint8_t* bp = static_cast<const uint8_t*>(v[bi].p);
         float value = 0;
         uint32_t cell = 0;
-        if (!g_test(bp + 0x738, reinterpret_cast<const double*>(rd<const uint8_t*>(ap, 0x718) + 0x78), &value, &cell)) return;
+        if (!g_test(bp + g_f.shape, reinterpret_cast<const double*>(rd<const uint8_t*>(ap, g_f.rigid) + 0x78), &value, &cell)) return;
         x.found = true;
         x.b = int(bi);
         x.entry = cell_entry(bp, cell);
@@ -236,7 +239,6 @@ void after_impl(const uint8_t* sim)
             if (x.found && rd<uint32_t>(a, g_res + 8) != *reinterpret_cast<const uint32_t*>(&x.value)) value_moved = true;
             continue;
         }
-        // Grid or data? Re-read everything now and ask both the full walk and the grid about this body.
         if (!fresh) {
             if (!collect(sim, g_fresh)) g_fresh.clear();
             g_fresh_grid.build(g_fresh);
@@ -465,6 +467,14 @@ bool install()
         swlog("body contain: game code differs from the expected build; off");
         return true;
     }
+    Fields f;
+    if (exit_site <= run_site || exit_site - run_site > 0x1000 ||
+        !body_contain::read_fields(reinterpret_cast<const uint8_t*>(run_site), reinterpret_cast<const uint8_t*>(exit_site), f) ||
+        (server && f.res != g_res)) {
+        game_code_missing("zone 0x30's loop (the vehicle body fields it reads aren't the expected code)");
+        return false;
+    }
+    g_f = f;
     g_test = reinterpret_cast<Test_t>(live(kTest));
     uint8_t* mem = alloc_near(run_site, 4096);
     if (!mem) {
@@ -482,7 +492,8 @@ bool install()
     }
     g_on = true;
     swlog("body contain: zone 0x30 finds containing bodies through a %.0f m grid (self-check against the game's loop every %d "
-          "ticks; \"body contain 5s\" lines)%s", body_contain::kCell, kCheckEvery,
+          "ticks; \"body contain 5s\" lines; body id +%#zx, rigid +%#zx, shape +%#zx, cells +%#zx, result +%#zx)%s",
+          body_contain::kCell, kCheckEvery, g_f.id, g_f.rigid, g_f.shape, g_f.ring, g_f.res,
           server ? "; dedicated server: the loop found in the server's own code" : "");
     return true;
 }

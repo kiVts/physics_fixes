@@ -25,8 +25,12 @@ constexpr uintptr_t kSubmitRet15 = 0x1407439e4;
 constexpr uintptr_t kGate = 0x140748860, kPreStep = 0x1405ec4b0, kPostLast = 0x1405ec6b0,
                     kLogic = 0x1405e8fb0, kQueueClear = 0x1408990b0, kSubmit = 0x14017d720;
 constexpr uintptr_t kPostLastRet13 = 0x140740ad7, kGateRet15 = 0x140743701; // return addresses in simulate
-constexpr size_t kSceneQueue = 0x30, kSceneInFlight = 0x3b8, kSceneRate = 0x2a8, kSceneTaskScene = 0x2b0,
-                 kSceneTaskFrame = 0x2b8, kSceneTaskOne = 0x2c0, kSceneTaskSlot = 0x2c8, kSceneTask = 0x1f0;
+constexpr size_t kSceneQueue = 0x30;
+struct SceneFields {
+    size_t in_flight = 0x3b8, rate = 0x2a8, task_scene = 0x2b0, task_frame = 0x2b8, task_one = 0x2c0, task_slot = 0x2c8,
+           task = 0x1f0; // relative to the scene
+};
+SceneFields g_sf;
 size_t g_game_scene = 0;
 constexpr size_t kSimAsync=0xa68;
 constexpr size_t kSimRateOverride = 0x90, kSimSamples = 0xc88, kSimSampleCap = 0xc90, kSimSampleHead = 0xc94,
@@ -38,6 +42,8 @@ using Simulate_t = void(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t,
 Simulate_t g_simulate = nullptr;
 using Gate_t = bool(__fastcall*)(void* sim);
 using PreStep_t = void(__fastcall*)(void* game, uint32_t tick);
+using PreStepD_t = void(__fastcall*)(void* game, double tick); // 1.15.28 on: the tick in xmm1
+using Drain_t = void(__fastcall*)(void* scene);                // 1.15.28 on: runs the scene's event queue, clears its rings
 using Four_t = uint64_t(__fastcall*)(void*, void*, void*, void*);
 using Logic_t = uint64_t(__fastcall*)(void*, void*, void*, void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 using Clear_t = void(__fastcall*)(void* queue);
@@ -49,6 +55,8 @@ Four_t g_post_last = nullptr;
 Four_t g_join = nullptr;
 Logic_t g_logic = nullptr;
 PreStep_t g_pre_step = nullptr;
+PreStepD_t g_pre_step_d = nullptr; // set instead of g_pre_step on builds whose pre-step takes a double
+Drain_t g_drain = nullptr;         // set on builds whose block drains through the helper
 Clear_t g_clear = nullptr;
 Submit_t g_submit = nullptr;
 uintptr_t g_ret13 = 0, g_ret15 = 0;
@@ -75,7 +83,7 @@ void preserve_native_post(EarlyLaunchContext& context)
     if(!context.submitted || at<uint8_t>(context.sim,kSimAsync))return;
     // Do not let a mid-tick mode toggle strand an already completed task's
     // native zone-10/11/12/13 processing. Delay only this toggle by one boundary.
-    if(at<uint8_t>(at<uintptr_t>(context.sim,0)+g_game_scene,kSceneInFlight)) {
+    if(at<uint8_t>(at<uintptr_t>(context.sim,0)+g_game_scene,g_sf.in_flight)) {
         t_transition.defer(context.sim,context.frame);
         at<uint8_t>(context.sim,kSimAsync)=1;
         context.disabled=true;
@@ -164,27 +172,33 @@ void launch_early(uintptr_t game, uintptr_t sim, EarlyLaunchContext& context)
     if(!at<uint8_t>(sim,kSimAsync))return;
     if (!g_gate(reinterpret_cast<void*>(sim))) return; // the 0x15 gate will say the same: nothing to step
     uintptr_t scene = game + g_game_scene;
-    if (at<uint8_t>(scene, kSceneInFlight)) { // can't happen after zone 0x10's wait; leave it to the old path
+    if (at<uint8_t>(scene, g_sf.in_flight)) { // can't happen after zone 0x10's wait; leave it to the old path
         g_skipped++;
         return;
     }
     if (!parallel_phase_begin()) return;
     context.phase_held = true;
-    g_pre_step(reinterpret_cast<void*>(game), at<uint32_t>(context.list, kR13PreStepArg));
-    Queue& q = at<Queue>(scene, kSceneQueue);
-    for (uint32_t i = 0; i < q.count; i++) {
-        uintptr_t ev = q.data[(q.head + i) % q.cap];
-        reinterpret_cast<Exec_t>(at<uintptr_t*>(ev, 0)[1])(reinterpret_cast<void*>(ev), reinterpret_cast<void*>(scene));
+    const uint32_t tick = at<uint32_t>(context.list, kR13PreStepArg);
+    if (g_pre_step_d) g_pre_step_d(reinterpret_cast<void*>(game), static_cast<double>(tick)); // cvtsi2sd of the uint32
+    else g_pre_step(reinterpret_cast<void*>(game), tick);
+    if (g_drain) {
+        g_drain(reinterpret_cast<void*>(scene));
+    } else {
+        Queue& q = at<Queue>(scene, kSceneQueue);
+        for (uint32_t i = 0; i < q.count; i++) {
+            uintptr_t ev = q.data[(q.head + i) % q.cap];
+            reinterpret_cast<Exec_t>(at<uintptr_t*>(ev, 0)[1])(reinterpret_cast<void*>(ev), reinterpret_cast<void*>(scene));
+        }
+        g_clear(&q);
     }
-    g_clear(&q);
     float rate = pick_rate(sim, context.rate_source);
-    at<uint8_t>(scene, kSceneInFlight) = 1;
-    at<float>(scene, kSceneRate) = rate;
-    at<uintptr_t>(scene, kSceneTaskScene) = scene;
-    at<uintptr_t>(scene, kSceneTaskFrame) = context.frame;
-    at<int32_t>(scene, kSceneTaskOne) = 1;
-    g_submit(reinterpret_cast<void*>(scene + kSceneTaskSlot), reinterpret_cast<void*>(scene + kSceneTask));
-    context.task = scene + kSceneTask;
+    at<uint8_t>(scene, g_sf.in_flight) = 1;
+    at<float>(scene, g_sf.rate) = rate;
+    at<uintptr_t>(scene, g_sf.task_scene) = scene;
+    at<uintptr_t>(scene, g_sf.task_frame) = context.frame;
+    at<int32_t>(scene, g_sf.task_one) = 1;
+    g_submit(reinterpret_cast<void*>(scene + g_sf.task_slot), reinterpret_cast<void*>(scene + g_sf.task));
+    context.task = scene + g_sf.task;
     context.pending = true;
     context.submitted = true;
     context.launched = true;
@@ -198,7 +212,7 @@ void __fastcall simulate_detour(uintptr_t sim, uintptr_t frame, uintptr_t list, 
     EarlyLaunchContext context{sim, frame, list, rate_source};
     t_transition.discard_other(sim,frame);
     if(t_transition.matches(sim,frame)) {
-        const bool native_post_pending=at<uint8_t>(at<uintptr_t>(sim,0)+g_game_scene,kSceneInFlight)!=0;
+        const bool native_post_pending=at<uint8_t>(at<uintptr_t>(sim,0)+g_game_scene,g_sf.in_flight)!=0;
         at<uint8_t>(sim,kSimAsync)=native_post_pending?1:0;
         if(!native_post_pending)t_transition.complete(sim,frame);
         context.disabled=true;
@@ -311,21 +325,41 @@ bool install()
     }
     g_mode = static_cast<int>(GetPrivateProfileIntW(L"parallel", L"early_launch", 0, settings_ini()));
     if (g_mode <= 0) return true; // lockstep: nothing hooked
-    g_pre_step = game_ptr<PreStep_t>(kPreStep);
-    g_clear = game_ptr<Clear_t>(kQueueClear);
+    const uintptr_t pre_step = game_live(kPreStep);
     g_submit = game_ptr<Submit_t>(kSubmit);
     g_ret13 = game_live(kPostLastRet13);
     g_ret15 = game_live(kGateRet15);
-    if (!g_pre_step || !g_clear || !g_submit || !g_ret13 || !g_ret15) return false;
+    if (!pre_step || !g_submit || !g_ret13 || !g_ret15) return false;
     const auto submit_end=game_live(kSubmitRet15);
     early_contract::Layout layout;
-    if (submit_end<=g_ret15 || !early_contract::decode(reinterpret_cast<const uint8_t*>(g_ret15),submit_end-g_ret15,
-            g_ret15,game_live(kSubmit),layout)) {
+    const auto* block = reinterpret_cast<const uint8_t*>(g_ret15);
+    const bool original = submit_end > g_ret15 &&
+                          early_contract::decode(block, submit_end - g_ret15, g_ret15, game_live(kSubmit), layout);
+    const bool r12 = !original && submit_end > g_ret15 &&
+                     early_contract::decode_r12(block, submit_end - g_ret15, g_ret15, game_live(kSubmit), pre_step, layout) &&
+                     early_contract::drain_ok(reinterpret_cast<const uint8_t*>(layout.drain), 0x60) &&
+                     early_contract::post_block_ok(reinterpret_cast<const uint8_t*>(submit_end), 31, layout);
+    if (!original && !r12) {
         swlog("early launch: launch/task/queue/rate field contract failed; native order retained");
         return false;
     }
-    if(!early_contract::async_mode(reinterpret_cast<const uint8_t*>(submit_end),8))return false;
+    if(!early_contract::async_mode(reinterpret_cast<const uint8_t*>(submit_end),9))return false;
+    if (original) {
+        g_pre_step = reinterpret_cast<PreStep_t>(pre_step);
+        g_clear = game_ptr<Clear_t>(kQueueClear);
+        if (!g_clear) return false;
+    } else {
+        g_pre_step_d = reinterpret_cast<PreStepD_t>(pre_step);
+        g_drain = reinterpret_cast<Drain_t>(layout.drain);
+    }
     g_game_scene = layout.scene;
+    g_sf.in_flight = layout.in_flight - layout.scene;
+    g_sf.rate = layout.rate - layout.scene;
+    g_sf.task_scene = layout.task_scene - layout.scene;
+    g_sf.task_frame = layout.task_frame - layout.scene;
+    g_sf.task_one = layout.task_one - layout.scene;
+    g_sf.task_slot = layout.task_slot - layout.scene;
+    g_sf.task = layout.task - layout.scene;
     if (!hook_game(kJoin, reinterpret_cast<void*>(&join_detour), reinterpret_cast<void**>(&g_join)) ||
         !hook_game(kGate, reinterpret_cast<void*>(&gate_detour), reinterpret_cast<void**>(&g_gate)) ||
         !hook_game(kSimulate, reinterpret_cast<void*>(&simulate_detour), reinterpret_cast<void**>(&g_simulate)) ||

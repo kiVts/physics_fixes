@@ -207,8 +207,6 @@ inline uintptr_t function_of(uintptr_t a)
     return p ? static_cast<uintptr_t>(image + p->BeginAddress) : 0;
 }
 
-// End of the function starting at f: its .pdata entry, followed by the fragments laid out right after it that chain back
-// to it; leaf code ends at its int3 padding (at most 0x1000 bytes).
 inline uintptr_t function_end(uintptr_t f)
 {
     if (!in_text(f)) return 0;
