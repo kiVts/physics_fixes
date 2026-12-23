@@ -1,3 +1,25 @@
+0.32.2: Faster servers; saves no longer empty vehicles; forest fires visible; fast saves optional.
+
+0.32.1: No black lines with MSAA and motion blur; camera screens cost less.
+
+0.32.0: Fast Spawn built in; F11 fullscreen; fewer crashes; parallel server radio; seats fixed.
+
+0.31.2: Fixes joining crashes from 0.31.0 with vehicles that use modded parts.
+
+0.31.1: Fixes a crash when joining servers whose vehicles use modded parts.
+
+0.31.0: Supports v1.15.33; full-screen map keeps the world's pace; smoother multiplayer; faster logic view.
+
+0.30.5: Multiplayer players no longer all crash at once when a vehicle catches fire.
+
+0.30.4: Updated for v1.15.32; faster multiplayer clients; SMAA and MSAA options; two crashes fixed.
+
+0.30.3: Updated for v1.15.29; features stay on through game updates that don't change them.
+
+0.30.2: Big ships and few-core PCs run faster; sounds no longer cut off early.
+
+0.30.1: Anti-aliasing and bloom work again; stacked weapon sounds no longer clip.
+
 0.30.0: Updated for v1.15.28; modded engine sounds play again; dedicated server text-box crash fixed.
 
 0.29.0: Crashes, fires and leaks run much faster; explosions hit the right vehicle part.
