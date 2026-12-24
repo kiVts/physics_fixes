@@ -8,8 +8,6 @@ struct Layout {
     size_t a = 0, b = 0, frame_a = 0, frame_b = 0;
 };
 
-// One ModRM memory operand without SIB (mod 00 / 01 / 10, rm != 100): base register (with REX.B), displacement and
-// length of ModRM + displacement; false for anything else (rip-relative included).
 inline bool mem_operand(const uint8_t* p, uint8_t rex, int* reg, int* base, int32_t* disp, int* len)
 {
     const uint8_t modrm = p[0], mod = modrm >> 6, rm = modrm & 7;
@@ -54,7 +52,6 @@ inline bool read_layout(const uint8_t* f, size_t n, Layout* out)
             slot = disp;
             base = b_reg;
         } else if (op == 0x8D && reg == kRcx && a >= 0 && b >= 0) {
-            // the record's register may change between the stores and the copies (rax, then r14)
             if (fa < 0) fa = disp;
             else if (fb < 0) {
                 fb = disp;

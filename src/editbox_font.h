@@ -5,6 +5,8 @@
 #include <initializer_list>
 #include <vector>
 
+#include "native_text_field_signatures.h"
+
 namespace editbox_font {
 
 struct Range {
@@ -35,7 +37,6 @@ inline std::vector<uintptr_t> calls_in(const uint8_t* p, size_t n, uintptr_t ima
     return out;
 }
 
-// Offset of `prefix disp32 suffix` in [p, p + n) when it occurs exactly once (its disp32 in *disp); -1 otherwise.
 inline long find_once(const uint8_t* p, size_t n, const uint8_t* prefix, size_t np, const uint8_t* suffix, size_t ns,
                       int32_t* disp)
 {
@@ -49,9 +50,9 @@ inline long find_once(const uint8_t* p, size_t n, const uint8_t* prefix, size_t 
     return at;
 }
 
-inline constexpr uint8_t kUpdateLoad[] = {0x4C, 0x8B, 0xAE};      // mov r13, [rsi+disp32]
+inline constexpr uint8_t kUpdateLoad[] = {0x4C, 0x8B, 0xAE};
 inline constexpr uint8_t kUpdateUse[] = {0x45, 0x8B, 0x7D, 0x18};
-inline constexpr uint8_t kHelperLoad[] = {0x4C, 0x8B, 0xB1};      // mov r14, [rcx+disp32]
+inline constexpr uint8_t kHelperLoad[] = {0x4C, 0x8B, 0xB1};
 inline constexpr uint8_t kHelperUse[] = {0x41, 0x8B, 0x7E, 0x18};
 inline constexpr size_t kHelperWindow = 0x60;
 
@@ -82,7 +83,38 @@ struct Sites {
     bool game_checks = false;      // the game's own update tests the font for null after loading it: nothing to guard
 };
 
-inline constexpr uint8_t kUpdateTest[] = {0x4D, 0x85, 0xED}; // test r13, r13 right after the font load
+inline constexpr uint8_t kUpdateTest[] = {0x4D, 0x85, 0xED};
+
+// `pattern` ("4C 8B ?? ..", the SDK's text-field contract format) at p, every byte inside the image.
+inline bool pattern_at(uintptr_t p, const char* pattern, uintptr_t image, size_t image_size)
+{
+    const size_t n = (strlen(pattern) + 1) / 3;
+    if (p < image || p + n > image + image_size) return false;
+    auto hex = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
+    for (size_t i = 0; i < n; i++) {
+        const char* x = pattern + 3 * i;
+        if (x[0] != '?' && reinterpret_cast<const uint8_t*>(p)[i] != ((hex(x[0]) << 4) | hex(x[1]))) return false;
+    }
+    return true;
+}
+
+inline bool game_checks_font_1532(uintptr_t update, uintptr_t image, size_t image_size)
+{
+    const char *update_full = nullptr, *helper_full = nullptr;
+    for (const auto& sig : kNativeTextFieldSignatures1532) {
+        if (!strcmp(sig.name, "visible_update")) update_full = sig.full;
+        if (!strcmp(sig.name, "span_width")) helper_full = sig.full;
+    }
+    unsigned call = 0;
+    for (const auto& c : kNativeTextFieldCalls1532)
+        if (!call && !strcmp(c.caller, "visible_update") && !strcmp(c.callee, "span_width")) call = c.offset;
+    if (!update_full || !helper_full || !call || !pattern_at(update, update_full, image, image_size)) return false;
+    const auto* site = reinterpret_cast<const uint8_t*>(update + call);
+    if (site[0] != 0xE8) return false;
+    int32_t rel;
+    memcpy(&rel, site + 1, 4);
+    return pattern_at(update + call + 5 + intptr_t(rel), helper_full, image, image_size);
+}
 
 inline Sites find(uintptr_t vtable, uintptr_t image, size_t image_size)
 {
@@ -101,6 +133,10 @@ inline Sites find(uintptr_t vtable, uintptr_t image, size_t image_size)
     if (!update) {
         // the game fixed it itself: one of the init's calls loads the font and tests it before any use
         for (uintptr_t t : calls_in(init.begin, init.size, image, image_size)) {
+            if (game_checks_font_1532(t, image, image_size)) {
+                s.game_checks = true;
+                return s;
+            }
             const Range c = function_of(t);
             int32_t d = 0;
             if (c.begin && find_once(c.begin, c.size, kUpdateLoad, sizeof kUpdateLoad, kUpdateTest, sizeof kUpdateTest, &d) >= 0) {
@@ -130,9 +166,6 @@ inline Sites find(uintptr_t vtable, uintptr_t image, size_t image_size)
     return s;
 }
 
-// Stub in front of a game function taking the text box in rcx: mov rax, [rcx+font]; test rax, rax; jz none;
-// jmp [rip+slot]; none: (xorps xmm0, xmm0;) ret. Only rax (and xmm0, the float result) change; no stack use.
-// *slot receives the address to continue at (the hook's trampoline).
 inline constexpr size_t kStubSize = 32, kSlotAt = 24;
 
 inline void write_stub(uint8_t* p, int32_t font, bool float_result)
@@ -141,13 +174,13 @@ inline void write_stub(uint8_t* p, int32_t font, bool float_result)
     auto put = [&](std::initializer_list<uint8_t> b) {
         for (uint8_t x : b) *e++ = x;
     };
-    put({0x48, 0x8B, 0x81}); // mov rax, [rcx+disp32]
+    put({0x48, 0x8B, 0x81});
     memcpy(e, &font, 4);
     e += 4;
-    put({0x48, 0x85, 0xC0});                   // test rax, rax
+    put({0x48, 0x85, 0xC0});
     put({0x74, 0x06});                         // jz none (past the 6-byte jmp)
     put({0xFF, 0x25, 0x06, 0x00, 0x00, 0x00});
-    if (float_result) put({0x0F, 0x57, 0xC0}); // none: xorps xmm0, xmm0
+    if (float_result) put({0x0F, 0x57, 0xC0});
     put({0xC3});                               // ret
     while (e < p + kSlotAt) *e++ = 0xCC;
     memset(p + kSlotAt, 0, 8);

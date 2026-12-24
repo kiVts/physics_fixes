@@ -291,8 +291,6 @@ HookRegistrar reg{{"box contacts", /*needs_known_build=*/true, &install}};
 
 } // namespace
 
-// Physics thread, before every stepSimulation (census.cpp): puts the stand-ins into the world's dispatcher. Checked
-// every step because a new world (menu -> game, reload) brings a new dispatcher, possibly at the same address.
 void box_contacts_step_begin(const void* world)
 {
     if (!g_on.load(std::memory_order_relaxed)) return;

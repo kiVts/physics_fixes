@@ -6,10 +6,13 @@
 #include "world.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
+
+const char* lab_sphere_state(const void* owner);
 
 namespace {
 
@@ -21,6 +24,10 @@ constexpr int kFollowTicks = 8;
 
 bool g_on = false;
 uintptr_t g_base = 0, g_size = 0;
+int g_every = 8;
+bool g_every_ab = false;
+uint64_t g_step = 0;
+ULONGLONG g_thin_log = 0;
 
 struct Track {
     double pos[3];
@@ -32,7 +39,13 @@ struct Track {
 std::unordered_map<const void*, Track> g_tracks;
 uint64_t g_tick = 0;
 int g_described = 0, g_jumps_logged = 0;
+bool g_fallen_census = false;
+int g_fallen_logged = 0;
 uint64_t g_win_objects = 0, g_win_bad = 0, g_win_new_bad = 0, g_win_jumps = 0, g_win_steps = 0;
+// distinct objects that jumped this window, and objects far below the world (y < -2 km: fell out of it; each such body
+// jumps > 100 m every tick once fast, so the jump count alone mostly counts how long one body has been falling)
+std::unordered_map<const void*, uint8_t> g_win_jumpers;
+uint64_t g_win_fallen = 0;
 ULONGLONG g_win_start = 0;
 
 bool far_or_nan(const double* p)
@@ -81,7 +94,7 @@ bool read_obj(const uint8_t* o, double* pos, Desc* d)
     }
 }
 
-void describe(const char* what, const uint8_t* o, const double* pos, const Track& t)
+void describe(const char* what, const uint8_t* o, const double* pos, const Track& t, bool owner_state = false)
 {
     double p[3];
     Desc d;
@@ -92,12 +105,12 @@ void describe(const char* what, const uint8_t* o, const double* pos, const Track
     const char* kind = d.internal == 2 ? "rigid body" : d.internal == 4 ? "ghost" : d.internal == 8 ? "soft body" : "other";
     GhostOwner go = d.internal == 4 ? ghost_owner(o) : kGhostNotCharacter;
     swlog("sanity: %s at tick %llu: %s %p (%s) flags 0x%x%s%s, activation %d, shape type %d, vehicle group %d%s, owner %p %s; "
-          "now (%.6g %.6g %.6g), last sane (%.6g %.6g %.6g) %llu ticks ago",
+          "now (%.6g %.6g %.6g), last sane (%.6g %.6g %.6g) %llu ticks ago%s",
           what, static_cast<unsigned long long>(g_tick), kind, o, self[0] ? self : "?", d.flags, (d.flags & 1) ? " static" : "",
           (d.flags & 2) ? " kinematic" : "", d.activation, d.shape, body_group(o),
           go == kGhostCharacterSeated ? ", CHARACTER ghost (seated)" : go == kGhostCharacterWalking ? ", CHARACTER ghost (walking)" : "",
           d.user, owner[0] ? owner : "", pos[0], pos[1], pos[2], t.good[0], t.good[1], t.good[2],
-          static_cast<unsigned long long>(g_tick - t.good_tick));
+          static_cast<unsigned long long>(g_tick - t.good_tick), owner_state ? lab_sphere_state(d.user) : "");
 }
 
 void window_log(ULONGLONG now)
@@ -106,18 +119,20 @@ void window_log(ULONGLONG now)
     if (now - g_win_start < 5000) return;
     if (g_win_steps)
         swlog("sanity 5s: %llu ticks, %.0f objects per tick, %llu impossible positions per tick on average (%llu objects newly "
-              "impossible), %llu jumps > %.0f m in one tick",
+              "impossible), %llu jumps > %.0f m between two looks (%zu objects), %.1f objects below -2 km per tick",
               static_cast<unsigned long long>(g_win_steps), double(g_win_objects) / double(g_win_steps), g_win_bad / g_win_steps,
-              static_cast<unsigned long long>(g_win_new_bad), static_cast<unsigned long long>(g_win_jumps), kJumpM);
+              static_cast<unsigned long long>(g_win_new_bad), static_cast<unsigned long long>(g_win_jumps), kJumpM,
+              g_win_jumpers.size(), double(g_win_fallen) / double(g_win_steps));
     g_win_start = now;
-    g_win_objects = g_win_bad = g_win_new_bad = g_win_jumps = g_win_steps = 0;
+    g_win_objects = g_win_bad = g_win_new_bad = g_win_jumps = g_win_steps = g_win_fallen = 0;
+    g_win_jumpers.clear();
     if (g_described > 30) g_described = 30; // room for a few new objects per window
     if (g_jumps_logged > 15) g_jumps_logged = 15;
+    if (g_fallen_logged > 25) g_fallen_logged = 25;
 }
 
 } // namespace
 
-// census.cpp, after every stepSimulation (physics thread).
 void sanity_after_step(const void* world_ptr)
 {
     if (!g_on || !world_ptr) return;
@@ -131,11 +146,22 @@ void sanity_after_step(const void* world_ptr)
         return;
     }
     if (n <= 0 || n > 1000000 || !objs) return;
+    int every = g_every;
+    if (g_every_ab) {
+        const ULONGLONG now = GetTickCount64();
+        const bool on = (now / 45000) % 2 == 0;
+        if (!on) every = 1;
+        if (now - g_thin_log >= 5000) {
+            g_thin_log = now;
+            swlog("sanity thin 5s: A/B, phase %s; each step looks at one object in %d in ON halves, lab only", on ? "ON" : "off", g_every);
+        }
+    }
+    g_step++;
     g_tick++;
     g_win_steps++;
     g_win_objects += n;
     if (g_tracks.size() > size_t(n) * 4 + 4096) g_tracks.clear(); // objects come and go: drop stale entries now and then
-    for (int i = 0; i < n; i++) {
+    for (int i = int(g_step % uint64_t(every)); i < n; i += every) {
         const uint8_t* o = nullptr;
         __try {
             o = objs[i];
@@ -147,7 +173,7 @@ void sanity_after_step(const void* world_ptr)
         auto [it, fresh] = g_tracks.try_emplace(o);
         Track& t = it->second;
         bool bad = far_or_nan(p);
-        if (bad) g_win_bad++;
+        if (bad) g_win_bad += uint64_t(every); // (it stands for as many: each step sees one object in `every`)
         if (fresh) {
             memcpy(t.pos, p, sizeof p);
             if (!bad) {
@@ -176,8 +202,13 @@ void sanity_after_step(const void* world_ptr)
             double d = std::sqrt(dx * dx + dy * dy + dz * dz);
             if (d > kJumpM) {
                 g_win_jumps++;
+                if (g_win_jumpers.size() < 100000) g_win_jumpers[o] = 1;
                 if (g_jumps_logged++ < 20) describe("jumped", o, p, t);
             }
+        }
+        if (!bad && p[1] < -2000.0) {
+            g_win_fallen += uint64_t(every);
+            if (g_fallen_census && t.pos[1] >= -2000.0 && g_fallen_logged++ < 30) describe("fell below -2 km", o, p, t, true);
         }
         if (!bad) {
             memcpy(t.good, p, sizeof p);
@@ -201,8 +232,11 @@ bool install()
     g_base = game_base();
     auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_base);
     g_size = reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_base + dos->e_lfanew)->OptionalHeader.SizeOfImage;
-    swlog("sanity: on (every physics object checked every tick: impossible positions and > %.0f m jumps are described; "
-          "\"sanity\" lines)", kJumpM);
+    g_every = std::clamp(int(GetPrivateProfileIntW(L"sanity", L"every", 8, settings_ini())), 1, 60);
+    g_every_ab = g_every > 1 && GetPrivateProfileIntW(L"lab", L"sanity_ab", 0, settings_ini()) != 0;
+    g_fallen_census = GetPrivateProfileIntW(L"lab", L"sanity_fallen", 0, settings_ini()) != 0;
+    swlog("sanity: on (every physics object checked every %d ticks: impossible positions and > %.0f m jumps are described; "
+          "\"sanity\" lines)", g_every, kJumpM);
     return true;
 }
 

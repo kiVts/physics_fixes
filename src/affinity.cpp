@@ -1,4 +1,5 @@
 
+#include "cpus.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
@@ -60,9 +61,15 @@ DWORD WINAPI loop(void*)
     ULONGLONG switched = GetTickCount64();
     swlog("isolate update: %s window (update thread %lu, core mask %#llx of %#llx)", on ? "ON" : "OFF",
           g_update_tid.load(), (unsigned long long)g_core, (unsigned long long)g_all);
+    DWORD logged = g_update_tid.load();
     for (;;) {
         apply(on);
         Sleep(2000);
+        if (const DWORD now_tid = g_update_tid.load(); now_tid != logged) {
+            logged = now_tid;
+            static int lines = 0;
+            if (++lines <= 5) swlog("isolate update: the update loop now runs on thread %lu", now_tid);
+        }
         if (g_mode == 2 && GetTickCount64() - switched >= 30000) {
             on = !on;
             switched = GetTickCount64();
@@ -75,12 +82,19 @@ bool install()
 {
     g_mode = static_cast<int>(GetPrivateProfileIntW(L"parallel", L"isolate_update", 1, settings_ini()));
     if (g_mode <= 0) return true;
+    if (const int usable = usable_processors(); !isolate_update_worthwhile(usable)) {
+        // A small PC (or a game held to a few processors): a core of its own for the update thread leaves the physics,
+        // render and logic pools too few (cpus.h); every thread may run anywhere.
+        swlog("isolate update: off on %d usable logical processors (needs 8)", usable);
+        return true;
+    }
     if (!find_core()) {
         swlog("isolate update: no separate physical core found; off");
         return true;
     }
     if (!swml()->on_loop(swml_self(), [](void*) {
-            if (!g_update_tid.load(std::memory_order_relaxed)) g_update_tid.store(GetCurrentThreadId());
+            const DWORD me = GetCurrentThreadId();
+            if (g_update_tid.load(std::memory_order_relaxed) != me) g_update_tid.store(me, std::memory_order_relaxed);
         }, nullptr, nullptr, nullptr)) {
         swlog("isolate update: no game loop events; off");
         return true;

@@ -61,8 +61,6 @@ constexpr const char* kPattern =
     "8b 4d c0 48 85 c9 74 05 e8 ?? ?? ?? ?? 40 84 ff 75 08 41 c7 46 ?? 05 00 00 00 48 8d 4d d0 e8 ?? "
     "?? ?? ?? 4c 8d 5c 24 60 49 8b 5b 28 49 8b 73 30 49 8b 7b 38 0f 28 74 24 50 49 8b e3 41 5f 41 5e "
     "5d c3";
-// Offsets in the function: the first clock call, the Lua call, the name's lea (48 8d 15 disp32), the stores of the
-// script's clock field (mov [r14+disp32], eax) and error state (mov dword [r14+disp8], 5).
 constexpr size_t kClockCall = 0xd9, kLuaCall = 0x127, kNameLea = 0x108, kClockStore = 0xde, kStateStore = 0x192;
 
 inline bool match(const uint8_t* p, const char* pattern = kPattern, size_t len = kLen)
@@ -89,7 +87,6 @@ inline uintptr_t call_target(const uint8_t* p, uintptr_t at, size_t off)
     return at + off + 5 + static_cast<intptr_t>(rel);
 }
 
-// Target of the rip-relative lea at p + off (7 bytes).
 inline uintptr_t lea_target(const uint8_t* p, uintptr_t at, size_t off)
 {
     int32_t rel;

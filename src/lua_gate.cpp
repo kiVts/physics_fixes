@@ -3,6 +3,7 @@
 #include "game.h"
 #include "log.h"
 #include "native_patch.h"
+#include "stub_frame.h"
 #include <windows.h>
 #include <algorithm>
 #include <cstdio>
@@ -106,8 +107,13 @@ const char* audited_builds()
 const char* locate_guarded(uintptr_t tb, uintptr_t te)
 {
     __try {
-        return locate(tb, te, game_build(), &g_contract, g_anchor, g_unit);
+        const uintptr_t image = game_base();
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || nt->Signature != IMAGE_NT_SIGNATURE) return "no game image";
+        return select(image, nt->OptionalHeader.SizeOfImage, tb, te, game_build(), &g_contract, g_anchor, g_unit);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_contract = nullptr;
         return "reading the game's code faulted";
     }
 }
@@ -121,6 +127,8 @@ bool verify()
         swlog("Lua unlocked: %s (build %08x; audited builds %s); microcontroller Lua stays under the lock", why, game_build(), audited_builds());
         return false;
     }
+    if (g_contract->build != game_build())
+        swlog("Lua unlocked: build %08x runs the code and data audited on %08x", game_build(), g_contract->build);
     g_allowed.clear();
     g_names.clear();
     const Contract& c = *g_contract;
@@ -186,6 +194,13 @@ const char* name_of(uintptr_t f)
     return it != g_names.end() && it->at == f ? it->name : nullptr;
 }
 
+uintptr_t named(const char* name)
+{
+    for (const NameAt& n : g_names)
+        if (!strcmp(n.name, name)) return n.at;
+    return 0;
+}
+
 uintptr_t timeout_hook() { return g_verified ? g_unit[g_contract->timeout_hook_unit] : 0; }
 uintptr_t alloc_fn() { return g_verified ? g_unit[g_contract->alloc_unit] : 0; }
 uintptr_t caller() { return g_verified ? g_unit[g_contract->caller_unit] : 0; }
@@ -204,6 +219,11 @@ bool patch(Check check, const std::atomic<int>* active)
     if (!mem) return false;
     const auto stub = stub_code(reinterpret_cast<uintptr_t>(active), reinterpret_cast<uintptr_t>(check));
     memcpy(mem + 16, stub.data(), stub.size());
+    {
+        stub_frame::Table unwind(mem, mem + 2048, mem + 4096, 1);
+        unwind.add(mem + 16 + 15, mem + 16 + 41, unwind.info(stub_frame::Codes{}.alloc(4, 0x28), 4));
+        if (!unwind.commit()) swlog("lua gate: the stub's unwind data couldn't be registered");
+    }
     const uintptr_t stub_at = reinterpret_cast<uintptr_t>(mem + 16);
     memcpy(mem, &stub_at, 8); // the call's pointer slot
     FlushInstructionCache(GetCurrentProcess(), mem, 16 + stub.size());

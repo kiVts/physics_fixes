@@ -110,7 +110,7 @@ bool install()
 {
     if (GetPrivateProfileIntW(L"microopt", L"ab", 0, settings_ini()))
         CloseHandle(CreateThread(nullptr, 0, ab_loop, nullptr, 0, nullptr));
-    g_mode = static_cast<int>(GetPrivateProfileIntW(L"box_aabb", L"mode", 0, settings_ini()));
+    g_mode = static_cast<int>(GetPrivateProfileIntW(L"box_aabb", L"mode", 2, settings_ini()));
     if (g_mode <= 0) {
         swlog("box aabb: off in settings.ini");
         return true;

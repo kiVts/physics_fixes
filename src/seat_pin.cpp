@@ -3,6 +3,7 @@
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
+#include "seat_pin_math.h"
 #include "seat_pin_record.h"
 #include "world.h"
 
@@ -38,26 +39,6 @@ uint64_t g_placed = 0, g_skipped = 0;
 double g_sum_m = 0, g_max_m = 0, g_win = 0;
 bool g_mismatch_logged = false;
 
-// 4x4 row-vector matrices, translation at 12..14
-void mul(const double a[16], const double b[16], double out[16])
-{
-    double r[16];
-    for (int i = 0; i < 4; i++)
-        for (int j = 0; j < 4; j++) r[4 * i + j] = a[4 * i] * b[j] + a[4 * i + 1] * b[4 + j] + a[4 * i + 2] * b[8 + j] + a[4 * i + 3] * b[12 + j];
-    memcpy(out, r, sizeof r);
-}
-
-// inverse of a rigid row-vector matrix
-void inv_rigid(const double m[16], double out[16])
-{
-    double r[16] = {};
-    for (int i = 0; i < 3; i++)
-        for (int j = 0; j < 3; j++) r[4 * i + j] = m[4 * j + i];
-    for (int j = 0; j < 3; j++) r[12 + j] = -(m[12] * r[j] + m[13] * r[4 + j] + m[14] * r[8 + j]);
-    r[15] = 1;
-    memcpy(out, r, sizeof r);
-}
-
 bool finite16(const double m[16])
 {
     for (int i = 0; i < 16; i++)
@@ -65,8 +46,12 @@ bool finite16(const double m[16])
     return true;
 }
 
-// 0 placed, 1 not seated / nothing to do, 2 the record isn't this character's seat joint
-int place(const uint8_t* ch, double& moved)
+bool g_ready = false; // install found everything (crew_pin.cpp asks)
+
+// 0 placed, 1 not seated / nothing to do, 2 the record isn't this character's seat joint. max_m: a placement further
+// than this from where the copy was is refused (this PC's character: its joint lags at most a few metres; pinned crew,
+// whose capsule Bullet isn't moving, accept any distance).
+int place(const uint8_t* ch, double& moved, double max_m = 50.0)
 {
     __try {
         const uint8_t* seat = *reinterpret_cast<const uint8_t* const*>(ch + g_seat_off);
@@ -77,20 +62,18 @@ int place(const uint8_t* ch, double& moved)
         uint8_t* b = *reinterpret_cast<uint8_t* const*>(rec + g_rec.b);
         uint8_t* capsule = *reinterpret_cast<uint8_t* const*>(ch + g_capsule_off);
         if (!a || !b || b != capsule) return 2;
-        double wa[16], fa[16], fb[16], ifb[16], t[16], wb[16];
+        double wa[16], fa[16], fb[16], wb[16];
         memcpy(wa, a + kSceneXform, sizeof wa);
         memcpy(fa, rec + g_rec.frame_a, sizeof fa);
         memcpy(fb, rec + g_rec.frame_b, sizeof fb);
         if (!finite16(wa) || !finite16(fa) || !finite16(fb) || std::fabs(fb[15] - 1.0) > 1e-6 || std::fabs(fa[15] - 1.0) > 1e-6)
             return 2;
-        inv_rigid(fb, ifb);
-        mul(ifb, fa, t);
-        mul(t, wa, wb);
-        if (!finite16(wb)) return 2;
+        // the rotation Bullet settles the capsule on, not frame A's basis as it is (sheared on reclined modded seats)
+        if (!seat_pin_math::joint_target(wa, fa, fb, wb) || !finite16(wb)) return 2;
         double* dst = reinterpret_cast<double*>(b + kSceneXform);
         double dx = wb[12] - dst[12], dy = wb[13] - dst[13], dz = wb[14] - dst[14];
         moved = std::sqrt(dx * dx + dy * dy + dz * dz);
-        if (moved > 50.0) return 2; // not the joint we think it is
+        if (moved > max_m) return 2; // not the joint we think it is
         memcpy(dst, wb, sizeof wb);
         return 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -164,6 +147,7 @@ bool install()
         return false;
     }
     if (!hook_address(sync, reinterpret_cast<void*>(&sync_detour), reinterpret_cast<void**>(&g_orig))) return false;
+    g_ready = true;
     swlog("seat pin: on (a multiplayer client draws and aims from this PC's seated character where its seat is, not where the "
           "joint lagging a driven vehicle left it; \"seat pin 10s\" lines)");
     return true;
@@ -172,3 +156,33 @@ bool install()
 HookRegistrar reg{{"seat pin", /*needs_known_build=*/true, &install, HookSide::client}};
 
 } // namespace
+
+// crew_pin.cpp (physics thread, read only): the character sits on a seat whose joint record is the one seat_pin knows
+// (the seat's joint record lists the character's first capsule as its second object, finite frames).
+bool seat_pin_joint_ok(const void* character)
+{
+    if (!g_ready || !character) return false;
+    __try {
+        const uint8_t* ch = static_cast<const uint8_t*>(character);
+        const uint8_t* seat = *reinterpret_cast<const uint8_t* const*>(ch + g_seat_off);
+        const uint8_t* rec = seat ? *reinterpret_cast<const uint8_t* const*>(seat + kSeatJoint) : nullptr;
+        if (!rec) return false;
+        const uint8_t* a = *reinterpret_cast<const uint8_t* const*>(rec + g_rec.a);
+        const uint8_t* b = *reinterpret_cast<const uint8_t* const*>(rec + g_rec.b);
+        const uint8_t* capsule = *reinterpret_cast<const uint8_t* const*>(ch + g_capsule_off);
+        double fa[16], fb[16];
+        memcpy(fa, rec + g_rec.frame_a, sizeof fa);
+        memcpy(fb, rec + g_rec.frame_b, sizeof fb);
+        return a && b && b == capsule && finite16(fa) && finite16(fb);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// crew_pin.cpp (update thread, its pose detour: the game is updating this live character): its first capsule's scene
+// copy put where the seat joint wants it, from any distance. True when placed.
+bool seat_pin_place_any(const void* character, double& moved)
+{
+    if (!g_ready || !character) return false;
+    return place(static_cast<const uint8_t*>(character), moved, INFINITY) == 0;
+}

@@ -43,7 +43,6 @@ HookRegistrar reg{{"broadphase", /*needs_known_build=*/true, &install}};
 
 } // namespace
 
-// Called by census.cpp at the start of every stepSimulation (physics thread, world not being changed).
 void broadphase_step_begin(void* world_ptr)
 {
     if ((!g_deferred && !g_active_only) || g_bad_layout) return;

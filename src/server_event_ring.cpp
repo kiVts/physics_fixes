@@ -17,7 +17,7 @@ struct FrameShape {
     uint32_t state = 0; // game state: the current state pointer
     uint32_t flag = 0;  // game state: byte, update thread running the world
     uint32_t ring = 0;  // game state: the simulate ring the frame frees
-    size_t site = 0;    // offset in the frame function of its `lea rcx, [rbx + ring]`
+    size_t site = 0;
     uintptr_t free_fn = 0;
 };
 
@@ -32,9 +32,6 @@ uintptr_t call_target(const uint8_t* f, uintptr_t va, size_t i) // E8 rel32 at f
     return va + i + 5 + uintptr_t(intptr_t(int32_t(rd32(f + i + 1))));
 }
 
-// The frame function's inline-update guard:
-//   mov rax, [rbx + world]; cmp [rbx + state], rax; jne; cmp byte [rbx + flag], r13b | 0; jne; ... call update
-// and its pair of ring frees: lea rcx, [rbx + a]; call free; lea rcx, [rbx + ring]; call free. Each exactly once.
 bool scan_frame(const uint8_t* f, size_t n, uintptr_t va, uintptr_t update, FrameShape& out)
 {
     FrameShape s;
@@ -44,9 +41,9 @@ bool scan_frame(const uint8_t* f, size_t n, uintptr_t va, uintptr_t update, Fram
             f[i + 9] == 0x83 && f[i + 14] == 0x75) {
             size_t j = i + 16, after = 0;
             uint32_t flag = 0;
-            if (f[j] == 0x44 && f[j + 1] == 0x38 && f[j + 2] == 0xAB && f[j + 7] == 0x75) // cmp [rbx + d], r13b
+            if (f[j] == 0x44 && f[j + 1] == 0x38 && f[j + 2] == 0xAB && f[j + 7] == 0x75)
                 flag = rd32(f + j + 3), after = j + 9;
-            else if (f[j] == 0x80 && f[j + 1] == 0xBB && f[j + 6] == 0x00 && f[j + 7] == 0x75) // cmp byte [rbx + d], 0
+            else if (f[j] == 0x80 && f[j + 1] == 0xBB && f[j + 6] == 0x00 && f[j + 7] == 0x75)
                 flag = rd32(f + j + 2), after = j + 9;
             if (!after) continue;
             bool calls = false;
@@ -90,7 +87,6 @@ bool free_shape_ok(const uint8_t* f, size_t n)
            has(f, n, {0x48, 0x8B, 0x0B, 0xE8});
 }
 
-// lea r64, [r64 + disp32] with that displacement (no SIB).
 bool has_lea_disp(const uint8_t* f, size_t n, uint32_t disp)
 {
     for (size_t i = 0; i + 7 <= n; i++)
@@ -116,7 +112,7 @@ bool update_thread_runs_world(const uint8_t* gs)
            *reinterpret_cast<void* const*>(gs + g_shape.state) == *reinterpret_cast<void* const*>(gs + g_shape.world);
 }
 
-void frame_handler(swml4::patch::Registers& r) // main thread, after `lea rcx, [rbx + ring]`
+void frame_handler(swml4::patch::Registers& r)
 {
     auto* gs = reinterpret_cast<const uint8_t*>(r.rbx);
     if (!g_active.load(std::memory_order_acquire) || !gs || !update_thread_runs_world(gs)) return;

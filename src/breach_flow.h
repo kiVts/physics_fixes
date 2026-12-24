@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "stub_frame.h"
 #include "breach_flow_code.h"
 
 namespace breach_flow {
@@ -408,7 +409,6 @@ inline bool find_query_sites(const uint8_t* flow, uintptr_t at, size_t n, Read r
     return true;
 }
 
-// The scale the query applies to the pollution read: the float operand of its "mulss xmm0, [rip + d]" at off.
 template <typename Read> inline bool query_scale(const uint8_t* q, uintptr_t at, size_t off, Read read, float* out)
 {
     if (memcmp(q + off, "\xF3\x0F\x59\x05", 4)) return false;
@@ -418,12 +418,10 @@ template <typename Read> inline bool query_scale(const uint8_t* q, uintptr_t at,
     return *out == *out && *out > 0; // a positive number
 }
 
-// The thunk an E8 site is pointed at: jmp [rip] to the handler (a normal function with the callee's signature, so the
-// stack arguments are where the callee expects them).
 constexpr size_t kThunkSize = 16;
 inline void build_thunk(uint8_t* out, uint64_t handler)
 {
-    static const uint8_t code[] = {0xFF, 0x25, 0, 0, 0, 0}; // jmp [rip + 0]
+    static const uint8_t code[] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(out, code, sizeof code);
     memcpy(out + 6, &handler, 8);
     out[14] = out[15] = 0xCC;
@@ -782,26 +780,29 @@ private:
 
 constexpr size_t kHeadStubSize = 96;
 inline size_t build_head_stub(uint8_t* out, uint64_t fn, uint8_t idx, const uint8_t* head, size_t head_len, uint64_t resume,
-                              uint64_t tail)
+                              uint64_t tail, uint8_t** frame = nullptr, uint8_t** frame_end = nullptr)
 {
     uint8_t* p = out;
     auto emit = [&](std::initializer_list<uint8_t> b) {
         for (uint8_t x : b) *p++ = x;
     };
-    emit({0x4C, 0x89, 0xE9});                     // mov rcx, r13
-    emit({0x8B, 0x54, 0x24, idx});                // mov edx, [rsp + idx]
+    uint8_t* f = nullptr;
+    emit({0x4C, 0x89, 0xE9});
+    emit({0x8B, 0x54, 0x24, idx});
     emit({0x4C, 0x8D, 0x44, 0x24, idx});
-    emit({0x48, 0x83, 0xEC, 0x20});               // sub rsp, 0x20
-    emit({0x48, 0xB8});                           // mov rax, fn
+    p = stub_frame::enter(p, resume, &f);
+    emit({0x48, 0xB8});
     memcpy(p, &fn, 8), p += 8;
-    emit({0xFF, 0xD0});                           // call rax
-    emit({0x48, 0x83, 0xC4, 0x20});               // add rsp, 0x20
+    emit({0xFF, 0xD0});
+    p = stub_frame::leave(p);
+    if (frame) *frame = f;
+    if (frame_end) *frame_end = p;
     emit({0x84, 0xC0});                           // test al, al
-    emit({0x75, static_cast<uint8_t>(head_len + 14)}); // jnz skip (over the head and its jmp [rip], dq)
+    emit({0x75, static_cast<uint8_t>(head_len + 14)});
     memcpy(p, head, head_len), p += head_len;     // the head's instructions
-    emit({0xFF, 0x25, 0, 0, 0, 0});               // jmp [rip] -> resume
+    emit({0xFF, 0x25, 0, 0, 0, 0});
     memcpy(p, &resume, 8), p += 8;
-    emit({0xFF, 0x25, 0, 0, 0, 0});               // skip: jmp [rip] -> tail
+    emit({0xFF, 0x25, 0, 0, 0, 0});
     memcpy(p, &tail, 8), p += 8;
     return static_cast<size_t>(p - out);
 }

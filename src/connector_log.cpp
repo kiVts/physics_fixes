@@ -1,10 +1,12 @@
 
+#include "connector_skip_core.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <intrin.h>
 #include <cmath>
 #include <cstdint>
@@ -38,6 +40,46 @@ Release_t g_orig_release = nullptr;
 Unlink_t g_orig_unlink = nullptr;
 Pass_t g_orig_pass = nullptr;
 Find_t g_find = nullptr;
+
+constexpr uintptr_t kIsHost = 0x140ceb6ff;
+const volatile uint8_t* g_is_host = nullptr;
+int g_skip_mode = 0;        // [client] skip_connector_pass
+uint64_t g_skip_period_ms = 60000;
+bool g_log_on = true;       // [diagnostics] connector_log
+uint64_t g_passes = 0, g_skipped = 0, g_pass_ticks = 0; // update thread only
+double g_skip_win = 0;
+int g_hc_mode = 0;
+uint64_t g_hc_period_ms = 45000;
+uint64_t g_hc_passes = 0, g_hc_skipped = 0, g_hc_ticks = 0;
+double g_hc_win = 0;
+struct RecordSums {
+    uint64_t connectors = 0, allocated = 0, cap = 0, count = 0;
+};
+RecordSums g_hc_before, g_hc_after;
+bool record_sums_raw(U list, RecordSums& out)
+{
+    __try {
+        const uintptr_t data = *reinterpret_cast<const uintptr_t*>(list + 0x10);
+        const uint32_t cap = *reinterpret_cast<const uint32_t*>(list + 0x18), head = *reinterpret_cast<const uint32_t*>(list + 0x1c),
+                       n = *reinterpret_cast<const uint32_t*>(list + 0x20);
+        if (!data || !cap || n > cap || n > 200000) return false;
+        for (uint32_t i = 0; i < n; i++) {
+            const uintptr_t c = *reinterpret_cast<const uintptr_t*>(data + size_t((head + i) % cap) * 8);
+            if (!c) continue;
+            out.connectors++;
+            out.allocated += *reinterpret_cast<const uintptr_t*>(c + 0x9e8) != 0;
+            out.cap += *reinterpret_cast<const uint32_t*>(c + 0x9f0);
+            out.count += *reinterpret_cast<const uint32_t*>(c + 0x9f8);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool skip_now()
+{
+    return connector_skip::decide(g_skip_mode, g_is_host ? int(*g_is_host != 0) : -1, GetTickCount64(), g_skip_period_ms);
+}
 
 LARGE_INTEGER g_freq{};
 double now_s()
@@ -141,8 +183,22 @@ const uint8_t* read_partner(const uint8_t* c)
 
 double speed(const float v[3]) { return std::sqrt(double(v[0]) * v[0] + double(v[1]) * v[1] + double(v[2]) * v[2]); }
 
+void forget_other_world(const uint8_t* table)
+{
+    AcquireSRWLockExclusive(&g_lock);
+    if (table != g_table) {
+        g_follow.clear();
+        g_partner.clear();
+        g_linked_pairs.clear();
+        g_refused_pairs.clear();
+        g_table = table;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
 void __fastcall link_req_detour(U table, U scene, int a, U pa, int b, U pb)
 {
+    if (reinterpret_cast<const uint8_t*>(table) != g_table) forget_other_world(reinterpret_cast<const uint8_t*>(table));
     tl_linked = false;
     tl_in_request = true;
     g_orig_req(table, scene, a, pa, b, pb);
@@ -150,7 +206,6 @@ void __fastcall link_req_detour(U table, U scene, int a, U pa, int b, U pb)
     bool linked = tl_linked;
     tl_linked = false;
     AcquireSRWLockExclusive(&g_lock);
-    g_table = reinterpret_cast<const uint8_t*>(table);
     g_req++;
     auto key = std::make_pair(std::min(a, b), std::max(a, b));
     if (linked) {
@@ -190,7 +245,7 @@ void __fastcall release_detour(U table, U scene, int id, U pos)
 {
     int outer = tl_release_id;
     tl_release_id = id;
-    g_table = reinterpret_cast<const uint8_t*>(table);
+    if (reinterpret_cast<const uint8_t*>(table) != g_table) forget_other_world(reinterpret_cast<const uint8_t*>(table));
     g_orig_release(table, scene, id, pos);
     tl_release_id = outer;
 }
@@ -227,8 +282,50 @@ void __fastcall unlink_detour(uint8_t* c, U scene)
 
 void __fastcall pass_detour(U a1, U a2, U a3, U a4)
 {
-    g_orig_pass(a1, a2, a3, a4);
+    if (reinterpret_cast<const uint8_t*>(a1) != g_table) forget_other_world(reinterpret_cast<const uint8_t*>(a1));
+    const bool skip = skip_now();
+    const bool hc = g_hc_mode && !skip && (dedicated_server() || (g_is_host && *g_is_host != 0));
+    const bool hc_skip = hc && g_hc_mode == 2 && (GetTickCount64() / g_hc_period_ms) % 2 == 1;
+    LARGE_INTEGER c0{}, c1{};
+    if (hc && !hc_skip) record_sums_raw(a1, g_hc_before);
+    if (g_skip_mode || hc) QueryPerformanceCounter(&c0);
+    if (!skip && !hc_skip) g_orig_pass(a1, a2, a3, a4);
     double t = now_s();
+    if (hc) {
+        QueryPerformanceCounter(&c1);
+        if (!hc_skip) record_sums_raw(a1, g_hc_after);
+        g_hc_passes++, g_hc_skipped += hc_skip, g_hc_ticks += hc_skip ? 0 : uint64_t(c1.QuadPart - c0.QuadPart);
+        if (g_hc_win == 0) g_hc_win = t;
+        if (t - g_hc_win >= 5.0) {
+            swlog("host connector pass 5s: %s, phase %s, %llu passes, %llu skipped, %.3f ms per pass run (lab only)",
+                  g_hc_mode == 2 ? "A/B" : "timed", hc_skip ? "ON" : "off", static_cast<unsigned long long>(g_hc_passes),
+                  static_cast<unsigned long long>(g_hc_skipped),
+                  g_hc_passes > g_hc_skipped ? 1000.0 * double(g_hc_ticks) / double(g_freq.QuadPart) / double(g_hc_passes - g_hc_skipped) : 0.0);
+            const double np = g_hc_passes > g_hc_skipped ? double(g_hc_passes - g_hc_skipped) : 1.0;
+            swlog("  magnet records per pass: %.0f connectors; before the pass %.0f rings allocated, capacity %.0f, records %.0f;"
+                  " after it %.0f allocated, capacity %.0f, records %.0f",
+                  g_hc_before.connectors / np, g_hc_before.allocated / np, g_hc_before.cap / np, g_hc_before.count / np,
+                  g_hc_after.allocated / np, g_hc_after.cap / np, g_hc_after.count / np);
+            g_hc_before = g_hc_after = RecordSums{};
+            g_hc_passes = g_hc_skipped = g_hc_ticks = 0;
+            g_hc_win = t;
+        }
+    }
+    if (g_skip_mode) {
+        QueryPerformanceCounter(&c1);
+        g_passes++, g_skipped += skip, g_pass_ticks += uint64_t(c1.QuadPart - c0.QuadPart);
+        if (g_skip_win == 0) g_skip_win = t;
+        if (t - g_skip_win >= 5.0) {
+            swlog("connector skip 5s: %s, phase %s, %llu passes, %llu skipped, %.3f ms per pass run%s",
+                  g_skip_mode == 2 ? "A/B" : "on", skip ? "ON" : "off", static_cast<unsigned long long>(g_passes),
+                  static_cast<unsigned long long>(g_skipped),
+                  g_passes > g_skipped ? 1000.0 * double(g_pass_ticks) / double(g_freq.QuadPart) / double(g_passes) : 0.0,
+                  g_is_host && *g_is_host ? " (hosting: the pass runs)" : "");
+            g_passes = g_skipped = g_pass_ticks = 0;
+            g_skip_win = t;
+        }
+    }
+    if (!g_log_on) return;
     AcquireSRWLockExclusive(&g_lock);
     for (auto it = g_follow.begin(); it != g_follow.end();) {
         double wait = it->step == 0 ? 1.0 : 3.0;
@@ -262,9 +359,6 @@ void __fastcall pass_detour(U a1, U a2, U a3, U a4)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-// The vehicle body's scene object offset, as zone 0x33's body pass reads it first thing ("cmp qword [rcx + SCENE], 0",
-// rcx = the body): the body moves it between builds (v1.15.28 shrank it by 0x58). 0 (released vehicles aren't
-// followed) when that code isn't there.
 size_t body_scene_offset()
 {
     const auto* p = reinterpret_cast<const uint8_t*>(game_live_if_mapped(kBodyPass));
@@ -283,11 +377,26 @@ size_t body_scene_offset()
 
 bool install()
 {
-    if (!GetPrivateProfileIntW(L"diagnostics", L"connector_log", 1, settings_ini())) {
+    QueryPerformanceFrequency(&g_freq);
+    g_log_on = GetPrivateProfileIntW(L"diagnostics", L"connector_log", 1, settings_ini()) != 0;
+    g_skip_mode = std::min(2, int(GetPrivateProfileIntW(L"client", L"skip_connector_pass", 1, settings_ini())));
+    g_skip_period_ms = 1000ull * std::max(10u, GetPrivateProfileIntW(L"client", L"skip_connector_period_s", 60, settings_ini()));
+    if (g_skip_mode && dedicated_server()) g_skip_mode = 0; // a server always runs the pass (it makes every link)
+    g_hc_mode = std::min(2, int(GetPrivateProfileIntW(L"lab", L"host_connector", 0, settings_ini())));
+    g_hc_period_ms = 1000ull * std::max(10u, GetPrivateProfileIntW(L"lab", L"host_connector_period_s", 45, settings_ini()));
+    if (g_hc_mode && !dedicated_server()) g_is_host = game_ptr<const volatile uint8_t*>(kIsHost);
+    if (g_hc_mode) swlog("host connector pass: %s (lab only)", g_hc_mode == 2 ? "timed, skipped in ON halves (wrong on purpose)" : "timed");
+    if (g_skip_mode) {
+        g_is_host = game_ptr<const volatile uint8_t*>(kIsHost);
+        if (!g_is_host) {
+            swlog("connector skip: the is-host byte isn't found on this build; off");
+            g_skip_mode = 0;
+        }
+    }
+    if (!g_log_on && !g_skip_mode) {
         swlog("connector log: off in settings");
         return true;
     }
-    QueryPerformanceFrequency(&g_freq);
     g_body_scene = body_scene_offset();
     g_find = game_ptr<Find_t>(kFindVehicle);
     if (!g_find) {
@@ -315,6 +424,19 @@ bool install()
     };
     bool server = false;
     for (const Target& t : targets) server |= t.server != 0;
+    if (!g_log_on) { // only the skip: a client's pass hook alone (a server never skips)
+        if (server) {
+            swlog("connector skip: a dedicated server hosts: off");
+            return true;
+        }
+        if (!hook_game(kPass, reinterpret_cast<void*>(&pass_detour), reinterpret_cast<void**>(&g_orig_pass))) {
+            swlog("connector skip: connection pass not found on this build; off");
+            return false;
+        }
+        swlog("connector skip: %s (a client skips the connection pass; links come from the host)",
+              g_skip_mode == 2 ? "A/B" : "on");
+        return true;
+    }
     for (const Target& t : targets) {
         bool ok = server ? t.server && hook_address(t.server, t.detour, t.orig) : hook_game(t.client, t.detour, t.orig);
         if (!ok) {
@@ -324,6 +446,9 @@ bool install()
     }
     swlog("connector log: links between vehicles' connectors (hardpoints), releases with their reason, where a released "
           "vehicle goes (\"connectors\" lines)%s", g_body_scene ? "" : "; released vehicles aren't followed on this build");
+    if (g_skip_mode)
+        swlog("connector skip: %s (a client skips the connection pass; links come from the host)",
+              g_skip_mode == 2 ? "A/B" : "on");
     return true;
 }
 

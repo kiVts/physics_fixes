@@ -22,9 +22,10 @@ int distance_ring(const double pos[3], const double player[3])
 namespace {
 
 constexpr uintptr_t kInputSender = 0x140863ea0;
-constexpr size_t kGameControlled = 0xcdab8, kControlledKind = 0, kControlledList = 0x90; // original build
+constexpr size_t kGameControlled = 0xcdab8, kControlledKind = 0, kControlledList = 0x90;
 constexpr size_t kCharCapsule = 0x478, kSceneRigid = 0xb8, kObjOrigin = 0x70, kCharPos = 0x68;
 constexpr ULONGLONG kStaleMs = 2000;
+constexpr ULONGLONG kCharFreshMs = 250;
 
 using Sender_t = void(__fastcall*)(void* game, int64_t a2, void* a3);
 Sender_t g_orig = nullptr;
@@ -32,9 +33,9 @@ Sender_t g_orig = nullptr;
 SRWLOCK g_lock = SRWLOCK_INIT;
 double g_pos[3];
 const void* g_char = nullptr;
-ULONGLONG g_seen = 0;
+ULONGLONG g_seen = 0, g_char_seen = 0;
 std::atomic<const uint8_t*> g_tick_owner{nullptr};
-bool g_logged = false;
+int g_logged_n = 0;
 std::atomic<const void*> g_game_state{nullptr};
 size_t g_controlled_off = 0;
 
@@ -69,16 +70,25 @@ void __fastcall sender_detour(void* game, int64_t a2, void* a3)
     double pos[3], own[3] = {};
     const uint8_t* ch = nullptr;
     int src = read_character(static_cast<const uint8_t*>(game), pos, own, ch);
-    if (!src) return;
+    if (!src) {
+        // no controlled character now: the last one may be gone already (its position stays usable for a while)
+        AcquireSRWLockExclusive(&g_lock);
+        g_char = nullptr;
+        g_char_seen = 0;
+        ReleaseSRWLockExclusive(&g_lock);
+        return;
+    }
     AcquireSRWLockExclusive(&g_lock);
     for (int i = 0; i < 3; i++) g_pos[i] = pos[i];
     g_char = ch;
-    g_seen = GetTickCount64();
+    g_seen = g_char_seen = GetTickCount64();
     ReleaseSRWLockExclusive(&g_lock);
-    if (!g_logged) {
-        g_logged = true;
-        swlog("local player: character at (%.0f, %.0f, %.0f) from its %s (character +0x68: (%.0f, %.0f, %.0f))", pos[0], pos[1], pos[2],
-              src == 1 ? "capsule body" : "own position", own[0], own[1], own[2]);
+    static const uint8_t* logged_char = nullptr; // each new character once (a respawn makes a new one); update thread
+    if (ch != logged_char && g_logged_n < 20) {
+        logged_char = ch;
+        g_logged_n++;
+        swlog("local player: character %p at (%.0f, %.0f, %.0f) from its %s (character +0x68: (%.0f, %.0f, %.0f))",
+              static_cast<const void*>(ch), pos[0], pos[1], pos[2], src == 1 ? "capsule body" : "own position", own[0], own[1], own[2]);
     }
 }
 
@@ -123,13 +133,30 @@ HookRegistrar reg{{"local player", /*needs_known_build=*/true, &install, HookSid
 
 } // namespace
 
+// The character the game controls right now (the sender's own test, read live), or null.
+const void* controlled_now()
+{
+    const uint8_t* game = static_cast<const uint8_t*>(g_game_state.load(std::memory_order_acquire));
+    if (!game || !g_controlled_off) return nullptr;
+    __try {
+        const uint8_t* c = *reinterpret_cast<const uint8_t* const*>(game + g_controlled_off);
+        if (!c || *reinterpret_cast<const int*>(c + kControlledKind) != 4) return nullptr;
+        const uint8_t* const* list = *reinterpret_cast<const uint8_t* const* const*>(c + kControlledList);
+        return list ? list[0] : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
 bool local_player_pos(double out[3], const void** character)
 {
     AcquireSRWLockShared(&g_lock);
-    bool ok = g_seen && GetTickCount64() - g_seen < kStaleMs;
+    const ULONGLONG now = GetTickCount64();
+    bool ok = g_seen && now - g_seen < kStaleMs;
     for (int i = 0; i < 3; i++) out[i] = g_pos[i];
-    if (character) *character = ok ? g_char : nullptr;
+    const void* ch = ok && g_char && g_char_seen && now - g_char_seen < kCharFreshMs ? g_char : nullptr;
     ReleaseSRWLockShared(&g_lock);
+    if (character) *character = ch && controlled_now() == ch ? ch : nullptr;
     return ok;
 }
 

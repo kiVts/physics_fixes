@@ -145,6 +145,13 @@ bool install()
     }
     uint8_t* mem = swml4::patch::allocate_near(loop, 4096);
     if (!mem) return false;
+    static_assert(std::size(g_events) * 128 <= 2048, "thunks below the unwind data");
+    { // every thunk slot's frame, registered before any hook goes live
+        stub_frame::Table unwind(mem, mem + 2048, mem + 4096, uint32_t(std::size(g_events)));
+        const uint8_t* info = script_events::thunk_info(unwind);
+        for (size_t i = 0; i < std::size(g_events); i++) unwind.add(mem + i * 128, mem + i * 128 + script_events::kThunkFrameEnd, info);
+        if (!unwind.commit()) swlog("script events: the thunks' unwind data couldn't be registered");
+    }
     int on = 0;
     for (size_t i = 0; i < std::size(g_events); i++) {
         Event& e = g_events[i];

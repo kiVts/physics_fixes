@@ -82,7 +82,6 @@ inline bool bullet_all_found(std::initializer_list<BulletFn> fns)
 
 namespace bullet_rtti {
 
-// The rip-relative target of the instruction at p whose disp32 starts at p + at and which ends at p + len.
 inline uintptr_t rip_target(const uint8_t* p, int at, int len)
 {
     return reinterpret_cast<uintptr_t>(p) + len + *reinterpret_cast<const int32_t*>(p + at);
@@ -95,7 +94,6 @@ inline bool writable(uintptr_t a)
     return (mi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE)) != 0;
 }
 
-// "inc dword [rip+counter]; ... jmp qword [rip+var]" (48 FF 25): btAlignedFree's call through sAlignedFreeFunc.
 inline uintptr_t free_jump(const uint8_t* p, int max)
 {
     for (int i = 0; i + 7 <= max; i++) {
@@ -120,7 +118,6 @@ inline void* bullet_aligned_free_var()
             if (f[i] == 0xCC && f[i + 1] == 0xCC) break;
             if (f[i] != 0xE9) continue;
             const auto* t = reinterpret_cast<const uint8_t*>(bullet_rtti::rip_target(f + i, 1, 5));
-            // btAlignedFreeInternal: test rcx,rcx; je +N; inc dword [rip+counter]; jmp [rip+var]
             if (!bullet_rtti::executable(reinterpret_cast<uintptr_t>(t)) || t[0] != 0x48 || t[1] != 0x85 || t[2] != 0xC9 ||
                 t[3] != 0x74 || t[5] != 0xFF || t[6] != 0x05)
                 continue;
@@ -277,14 +274,12 @@ inline uintptr_t find_bytes(uintptr_t from, uintptr_t to, const char* pattern)
     return 0;
 }
 
-// Follows "jmp rel32" thunks (MSVC's jump stubs in vtables).
 inline uintptr_t through_jumps(uintptr_t f)
 {
     for (int i = 0; i < 4 && in_text(f) && *reinterpret_cast<const uint8_t*>(f) == 0xE9; i++) f = rel32_target(f);
     return f;
 }
 
-// "jmp qword [rip+var]" (48 FF 25 or FF 25) in [p, p + max) to a writable variable holding code: the variable, or 0.
 inline uintptr_t jump_var(const uint8_t* p, int max)
 {
     for (int i = 0; i + 6 <= max; i++) {
@@ -350,7 +345,6 @@ inline void* bullet_aligned_alloc_var()
             if (f[i] == 0xCC && f[i + 1] == 0xCC) break;
             if (f[i] != 0xE9) continue;
             const auto* t = reinterpret_cast<const uint8_t*>(bullet_rtti::rel32_target(reinterpret_cast<uintptr_t>(f + i)));
-            // btAlignedAllocInternal: inc dword [rip+counter]; jmp [rip+var]
             if (!bullet_rtti::executable(reinterpret_cast<uintptr_t>(t)) || t[0] != 0xFF || t[1] != 0x05) continue;
             if (uintptr_t v = bullet_rtti::jump_var(t + 6, 7)) return reinterpret_cast<void*>(v);
         }
@@ -383,7 +377,6 @@ inline bool bullet_profile_scope_of(uintptr_t f, BulletProfileScope* out)
         for (uintptr_t p = at + 17; p + 10 <= end; p++) {
             if (memcmp(reinterpret_cast<const void*>(p), lea, 5) != 0 || *reinterpret_cast<const uint8_t*>(p + 5) != 0xE8) continue;
             const uintptr_t t = rel32_target(p + 5);
-            // sub rsp, 0x28; call [rip+leave]
             if (t != ctor && function_start(t) && !memcmp(reinterpret_cast<const void*>(t), "\x48\x83\xEC\x28\xFF\x15", 6))
                 leave = rip_target(reinterpret_cast<const uint8_t*>(t) + 4, 2, 6);
         }
@@ -475,7 +468,6 @@ inline bool bullet_island_functions(uintptr_t* build, uintptr_t* process, uintpt
         const uintptr_t lend = function_end(last);
         uintptr_t inner_site = 0;
         const uintptr_t inner = lend ? next_call(last, std::min(last + 0x30, lend), &inner_site) : 0;
-        // a wrapper ends in its tail jump: "jmp rel32" as its last instruction
         const uintptr_t jump = inner && lend >= 5 && *reinterpret_cast<const uint8_t*>(lend - 5) == 0xE9 ? lend - 5 : 0;
         if (jump && function_start(rel32_target(jump))) { // buildAndProcessIslands
             *build = inner, *process = rel32_target(jump);
@@ -512,7 +504,7 @@ inline bool bullet_game_allocators(uintptr_t* alloc, uintptr_t* free_fn)
             uintptr_t ca = 0, cb = 0;
             for (uintptr_t q = p - 0x20; q < p; q++) {
                 const auto* x = reinterpret_cast<const uint8_t*>(q);
-                if (x[0] == 0x48 && x[1] == 0x8D && x[2] == 0x0D) ca = rip_target(x, 3, 7);      // lea rcx, [rip+alloc]
+                if (x[0] == 0x48 && x[1] == 0x8D && x[2] == 0x0D) ca = rip_target(x, 3, 7);
                 else if (x[0] == 0x48 && x[1] == 0x8D && x[2] == 0x15) cb = rip_target(x, 3, 7);
             }
             if (!function_start(ca) || !function_start(cb) || (a && (a != ca || b != cb))) return false;

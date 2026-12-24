@@ -1,4 +1,5 @@
 
+#include "cpus.h"
 #include "hull_rays.h"
 #include "join_wait.h"
 #include "mt_settings.h"
@@ -33,11 +34,14 @@ std::mutex g_jobs_mu; // claim/copy and batch reset must be one transaction
 std::atomic<int> g_queued{0};       // published job count
 std::atomic<int> g_next{0}, g_done{0};
 std::atomic<bool> g_loop_join{false}, g_task_join{false}, g_on{false};
+bool g_server = false;
 std::mutex g_mx;
 std::condition_variable g_cv;
 uint64_t g_gen = 0;
+int g_asleep = 0; // workers waiting on g_cv, under g_mx
+constexpr int kWorthWaking = 6;
 DWORD g_update_tid = 0;
-std::atomic<uint64_t> g_casts{0}, g_deferred{0}, g_cycles{0}, g_join_wait{0};
+std::atomic<uint64_t> g_casts{0}, g_deferred{0}, g_cycles{0}, g_here_cycles{0}, g_join_wait{0};
 // joins that found casts outstanding, by site x (0 pool thread, 1 update thread): count, cycles in the join, cycles of
 // that spent casting (the joiner helps) rather than waiting
 constexpr int kSites = static_cast<int>(HullJoin::count);
@@ -67,7 +71,11 @@ void worker()
     for (;;) {
         {
             std::unique_lock<std::mutex> lk(g_mx);
-            g_cv.wait(lk, [&] { return g_gen != seen; });
+            while (g_gen == seen) {
+                ++g_asleep;
+                g_cv.wait(lk);
+                --g_asleep;
+            }
             seen = g_gen;
         }
         run_some();
@@ -79,6 +87,12 @@ void __fastcall rays_detour(uint8_t* sampler, void* ocean, const double* box)
     g_casts.fetch_add(1, std::memory_order_relaxed);
     if (!g_on || !g_loop_join || !g_task_join || GetCurrentThreadId() != g_update_tid || !box) {
         g_orig(sampler, ocean, box);
+        return;
+    }
+    if (hull_tasks_run_here()) { // its task follows at once and would wait for them
+        const uint64_t t0 = __rdtsc();
+        g_orig(sampler, ocean, box);
+        g_here_cycles.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
         return;
     }
     // g_jobs only grows between joins; the pool reads entries below g_queued, published after the write
@@ -95,11 +109,14 @@ void __fastcall rays_detour(uint8_t* sampler, void* ocean, const double* box)
         g_queued.store(n + 1, std::memory_order_release);
     }
     g_deferred.fetch_add(1, std::memory_order_relaxed);
+    if (n + 1 - g_next.load(std::memory_order_relaxed) < kWorthWaking) return;
+    bool wake;
     {
         std::lock_guard<std::mutex> lk(g_mx);
         g_gen++;
+        wake = g_asleep > 0;
     }
-    g_cv.notify_all();
+    if (wake) g_cv.notify_one();
 }
 
 DWORD WINAPI log_loop(void*)
@@ -159,7 +176,7 @@ bool install()
         return true;
     }
     int threads = static_cast<int>(GetPrivateProfileIntW(L"hull_rays", L"threads", 0, ini.c_str()));
-    if (threads <= 0) threads = 3;
+    if (threads <= 0) threads = auto_threads(3);
     threads = std::clamp(threads, 1, 16);
     if (!swml()->on_loop(swml_self(), [](void*) {
             DWORD tid = GetCurrentThreadId();
@@ -172,6 +189,7 @@ bool install()
         swlog("hull rays: no game loop events; off");
         return true;
     }
+    g_server = dedicated_server();
     g_jobs.reserve(4096);
     if (!hook_game(kRays, reinterpret_cast<void*>(&rays_detour), reinterpret_cast<void**>(&g_orig))) return false;
     for (int i = 0; i < threads; i++) std::thread(worker).detach();
@@ -187,9 +205,11 @@ HookRegistrar reg{{"hull rays", /*needs_known_build=*/true, &install}};
 } // namespace
 
 bool hull_rays_enabled() { return settings_on(); }
+uint64_t hull_rays_cycles() { return g_cycles.load(std::memory_order_relaxed) + g_here_cycles.load(std::memory_order_relaxed); }
 
 void hull_rays_join(HullJoin site)
 {
+    if (g_server && site == HullJoin::loop && g_update_tid != GetCurrentThreadId()) g_update_tid = GetCurrentThreadId();
     if (g_done.load(std::memory_order_acquire) == g_queued.load(std::memory_order_acquire)) {
         // all done: the update thread starts the next batch from empty
         if (GetCurrentThreadId() == g_update_tid && g_queued.load(std::memory_order_relaxed)) {

@@ -604,6 +604,12 @@ void __fastcall near_detour(void* pair, void* dispatcher, const void* info)
         if (clear_contacts(pair, dispatcher)) lod_note_cleared();
         return;
     }
+    if (!skip && lightweight_client_pair(a, b)) {
+        // Lightweight client (vehicle_mt.cpp): two vehicles frozen on this client, or one and the static world. Their copies
+        // are moved by the host and the solver writes nothing back to them; nothing near this player reads the contact.
+        if (clear_contacts(pair, dispatcher)) lightweight_client_note_cleared();
+        return;
+    }
     if (!skip && far_physics_pair(a, b)) return; // far physics: held bodies stand still on this sub-step (far_physics.cpp)
     if (skip) {
         // No algorithm, no manifold for this pair.

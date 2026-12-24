@@ -1,7 +1,9 @@
 
+#include "stub_frame.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
+#include "resolve.h"
 #include "sdk.h"
 
 #include <windows.h>
@@ -23,10 +25,10 @@ Test_t g_test = nullptr;
 
 enum Kind { kResultRdx, kResultR13, kFoundJump };
 struct Site {
-    uintptr_t at;    // cmp edi, r15d; je  (41 3B FF 74 xx)
+    uintptr_t at;
     Kind kind;
-    bool ring_rsi;   // ring register: rsi (else rbx)
-    int point_base;  // 0 = rbp, 1 = rsp
+    bool ring_rsi;
+    int point_base;
     int point_off;
     int value_base, value_off, cell_base, cell_off;
     int found_off;   // kFoundJump: where the loop goes on a hit, from `at`
@@ -39,6 +41,8 @@ const Site kSites[] = {
     {0x1404f5115, kFoundJump, true, 1, 0x50, 0, 0x78, 0, 0x90, 0x3a},
 };
 constexpr int kNSites = sizeof kSites / sizeof kSites[0];
+constexpr char kFoundJumpPattern[] = "F2 44 0F 11 54 24 60 41 3B FF 0F 84 ?? ?? ?? ?? 8B 46 0C 4C 8D 8D 90 00 00 00 33 D2";
+constexpr int kFoundJumpPatternSite = 7;
 constexpr int kCheckEvery = 64;
 constexpr double kCell = 16.0, kMargin = 2.0;
 
@@ -139,7 +143,9 @@ const std::vector<uint32_t>& candidates(const Grid& g, std::vector<uint32_t>& ou
 
 uint64_t entry_of(const uint8_t* q, uint32_t cell)
 {
-    uint32_t idx = (rd<uint32_t>(q, 0x854) + cell) % rd<uint32_t>(q, 0x850);
+    const uint32_t cap = rd<uint32_t>(q, 0x850);
+    if (!cap) return 0; // no capacity (freed or half-built): "not found", the game's loop exit
+    uint32_t idx = (rd<uint32_t>(q, 0x854) + cell) % cap;
     return rd<uint64_t>(rd<const uint8_t*>(q, 0x848), size_t(idx) * 8);
 }
 
@@ -248,34 +254,34 @@ uint8_t* alloc_near(uintptr_t target, size_t size)
     return nullptr;
 }
 
-// One stub per site. In: the loop's registers (edi = start index, r15d = end, ring in rbx / rsi, rbp, rsp 16-aligned
-// as at the loop's own call). Out: as the loop leaves them.
-uint8_t* make_stub(uint8_t* p, int site, uintptr_t at, uintptr_t not_found, uintptr_t found)
+uint8_t* make_stub(uint8_t* p, int site, uintptr_t at, uintptr_t not_found, uintptr_t found, uint8_t** frame, uint8_t** frame_end)
 {
     const Site& s = kSites[site];
     uint8_t* start = p;
     emit(p, {0x4C, 0x89, 0x74, 0x24, 0x20});
     emit(p, {0x89, 0x7C, 0x24, 0x28});
     emit(p, {0x44, 0x89, 0x7C, 0x24, 0x2C});
-    emit(p, {0xB9}), memcpy(p, &site, 4), p += 4;        // mov ecx, site
+    emit(p, {0xB9}), memcpy(p, &site, 4), p += 4;
     if (s.ring_rsi) emit(p, {0x48, 0x89, 0xF2});
     else emit(p, {0x48, 0x89, 0xDA});
     emit(p, {0x49, 0x89, 0xE8});
-    emit(p, {0x49, 0x89, 0xE1});                         // mov r9, rsp
-    emit(p, {0x48, 0xB8}), put64(p, reinterpret_cast<uint64_t>(&cw_search)); // mov rax, cw_search
-    emit(p, {0xFF, 0xD0});                               // call rax
+    emit(p, {0x49, 0x89, 0xE1});
+    p = stub_frame::enter(p, not_found, frame);
+    emit(p, {0x48, 0xB8}), put64(p, reinterpret_cast<uint64_t>(&cw_search));
+    emit(p, {0xFF, 0xD0});
+    *frame_end = p = stub_frame::leave(p);
     emit(p, {0x4C, 0x8B, 0x74, 0x24, 0x20});
     emit(p, {0x8B, 0x7C, 0x24, 0x28});
-    emit(p, {0x48, 0x85, 0xC0});                         // test rax, rax
+    emit(p, {0x48, 0x85, 0xC0});
     uint8_t* jz = p;
     emit(p, {0x74, 0x00});                               // jz not_found
     if (s.kind == kResultRdx) emit(p, {0x48, 0x89, 0xC2});
-    if (s.kind == kResultR13) emit(p, {0x49, 0x89, 0xC5}); // mov r13, rax
-    emit(p, {0x49, 0xBB}), put64(p, found);              // mov r11, found
-    emit(p, {0x41, 0xFF, 0xE3});                         // jmp r11
+    if (s.kind == kResultR13) emit(p, {0x49, 0x89, 0xC5});
+    emit(p, {0x49, 0xBB}), put64(p, found);
+    emit(p, {0x41, 0xFF, 0xE3});
     jz[1] = static_cast<uint8_t>(p - (jz + 2));
-    emit(p, {0x49, 0xBB}), put64(p, not_found);          // mov r11, not_found (the loop's je target)
-    emit(p, {0x41, 0xFF, 0xE3});                         // jmp r11
+    emit(p, {0x49, 0xBB}), put64(p, not_found);
+    emit(p, {0x41, 0xFF, 0xE3});
     (void)start, (void)at;
     return p;
 }
@@ -317,9 +323,10 @@ bool install()
     // check every site first; patch only if all are as expected
     uintptr_t at[kNSites], nf[kNSites], fd[kNSites];
     for (int i = 0; i < kNSites; i++) {
-        at[i] = game_live(kSites[i].at);
+        // the found-jump site by its code first (a mapped address only where the pattern isn't there)
+        const uintptr_t by_code = kSites[i].kind == kFoundJump ? native_find_pattern(kFoundJumpPattern) : 0;
+        at[i] = by_code ? by_code + kFoundJumpPatternSite : game_live(kSites[i].at);
         const uint8_t* b = reinterpret_cast<const uint8_t*>(at[i]);
-        // cmp edi, r15d; then je rel8 (74 xx) or je rel32 (0F 84 xx xx xx xx)
         bool short_je = at[i] && b[3] == 0x74, near_je = at[i] && b[3] == 0x0F && b[4] == 0x84;
         if (!at[i] || b[0] != 0x41 || b[1] != 0x3B || b[2] != 0xFF || !(short_je || near_je)) {
             swlog("contain walk: loop %d isn't the expected code; off", i);
@@ -348,12 +355,18 @@ bool install()
     if (!mem) return true;
     uint8_t* p = mem;
     uint8_t* stub[kNSites];
+    stub_frame::Table unwind(mem, mem + 2048, mem + 4096, kNSites);
+    const uint8_t* frame_info = stub_frame::frame_info(unwind);
     for (int i = 0; i < kNSites; i++) {
         stub[i] = p;
-        p = make_stub(p, i, at[i], nf[i], fd[i]);
+        uint8_t *frame = nullptr, *frame_end = nullptr;
+        p = make_stub(p, i, at[i], nf[i], fd[i], &frame, &frame_end);
+        unwind.add(frame, frame_end, frame_info);
         p = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p) + 15) & ~uintptr_t(15));
     }
+    if (p > mem + 2048) return true;
     FlushInstructionCache(GetCurrentProcess(), mem, p - mem);
+    if (!unwind.commit()) swlog("contain walk: the stubs' unwind data couldn't be registered");
     g_on = true;
     for (int i = 0; i < kNSites; i++) {
         int64_t rel = reinterpret_cast<intptr_t>(stub[i]) - static_cast<intptr_t>(at[i] + 5);

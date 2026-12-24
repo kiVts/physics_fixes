@@ -1,4 +1,5 @@
 
+#include "cpus.h"
 #include "damage_settings.h"
 #include "call_stub.h"
 #include "code_range_list.h"
@@ -390,7 +391,7 @@ void install_parallel(uintptr_t cell)
         return;
     }
     int threads = static_cast<int>(GetPrivateProfileIntW(L"damage_overlay", L"threads", 0, ini));
-    if (threads <= 0) threads = std::min(static_cast<int>(std::thread::hardware_concurrency()) - 2, 4);
+    if (threads <= 0) threads = auto_threads(4);
     threads = std::max(1, std::min(threads, 16));
     g_reset = reinterpret_cast<Reset_t>(reset);
     for (int i = 1; i <= threads; i++) std::thread(worker, i).detach();
@@ -457,3 +458,8 @@ bool install()
 HookRegistrar reg{{"damage_overlay", /*needs_known_build=*/true, &install, HookSide::client}};
 
 } // namespace
+
+// far_body.cpp: the stub this part puts in front of the per-body pass (its detour's target), 0 before / without it.
+// [client] far_body_parts accepts this one detour on the code it checks: the stub's calls (pass_enter / pass_leave and the
+// game's own rebuilds) don't read a body's part rings.
+uintptr_t overlay_cells_pass_stub() { return g_pass_tramp ? reinterpret_cast<uintptr_t>(g_block) : 0; }

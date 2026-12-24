@@ -13,7 +13,6 @@ inline uintptr_t call_target(uintptr_t site)
     return site + 5 + rel;
 }
 
-// "mov edx, SIZE; lea rcx, [rsp + d8]; call helper" ending at the call
 inline bool site_ok(uintptr_t site, uintptr_t helper)
 {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(site);
@@ -31,7 +30,7 @@ inline bool helper_ok(uintptr_t helper, uintptr_t amalloc, uintptr_t afree, uint
     const uint8_t* p = reinterpret_cast<const uint8_t*>(helper);
     bool cmp = false;
     for (int i = 0; i + 3 <= 0x20; i++)
-        if (p[i] == 0x39 && p[i + 1] == 0x51 && p[i + 2] == 0x08) cmp = true; // cmp [rcx+8], edx
+        if (p[i] == 0x39 && p[i + 1] == 0x51 && p[i + 2] == 0x08) cmp = true;
     if (!cmp) return false;
     int calls = 0;
     bool freed = false, allocated = false, ended = false;

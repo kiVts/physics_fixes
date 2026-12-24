@@ -22,10 +22,10 @@ inline void make(uint8_t* at, const void* fast_f, const void* fast_lld, const vo
 {
     const uint8_t code[] = {
         0x0F, 0xB6, 0x02,
-        0x83, 0xF8, 0x25,             // 03 cmp eax, '%'
+        0x83, 0xF8, 0x25,
         0x75, 0x00,                   // 06 jne orig (patched)
         0x0F, 0xB6, 0x42, 0x01,
-        0x83, 0xF8, 0x66,             // 0c cmp eax, 'f'
+        0x83, 0xF8, 0x66,
         0x75, 0x00,                   // 0f jne try_l (patched)
         0x80, 0x7A, 0x02, 0x00,
         0x75, 0x00,                   // 15 jne orig (patched)
@@ -34,7 +34,7 @@ inline void make(uint8_t* at, const void* fast_f, const void* fast_lld, const vo
     memcpy(at, code, sizeof code);
     put_jmp_abs(at + 0x17, fast_f); // 0x17..0x25
     const uint8_t code_l[] = {
-        0x83, 0xF8, 0x6C,             // 25 cmp eax, 'l'
+        0x83, 0xF8, 0x6C,
         0x75, 0x00,                   // 28 jne orig
         0x80, 0x7A, 0x02, 0x6C,
         0x75, 0x00,                   // 2e jne orig

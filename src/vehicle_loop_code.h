@@ -7,17 +7,17 @@
 namespace vehicle_loop {
 
 enum class HoleKind : uint8_t {
-    kFrame,    // rbp disp8: a frame slot (the server's frame is laid out differently)
-    kBody,     // [rbx + disp32]: a vehicle body field
-    kVehicle,  // [rsi / rbx + disp32]: a vehicle field
+    kFrame,
+    kBody,
+    kVehicle,
     kTickSlot,
-    kCall,     // call rel32
+    kCall,
 };
 struct Hole {
     uint16_t at;
     uint8_t size;
     HoleKind kind;
-    uint32_t original; // the original build's value (kCall: 0)
+    uint32_t original;
 };
 
 inline constexpr uint8_t kLoop[0x21a] = {
@@ -57,48 +57,48 @@ inline constexpr uint8_t kLoop[0x21a] = {
     0x30, 0x03, 0x00, 0x00, 0x0f, 0x82, 0xe6, 0xfd, 0xff, 0xff,
 };
 inline constexpr Hole kLoopHoles[] = {
-    {0x02e, 1, HoleKind::kFrame, 0xf8}, // mov qword ptr [rbp - 8], rsi
-    {0x051, 1, HoleKind::kFrame, 0x88}, // mov dword ptr [rbp - 0x78], r15d
-    {0x05a, 4, HoleKind::kVehicle, 0x29c}, // movzx eax, byte ptr [rsi + 0x29c]
-    {0x060, 1, HoleKind::kFrame, 0x80}, // mov byte ptr [rbp - 0x80], al
-    {0x08f, 1, HoleKind::kFrame, 0xe8}, // mov rax, qword ptr [rbp - 0x18]
-    {0x098, 1, HoleKind::kFrame, 0xe0}, // mov rax, qword ptr [rbp - 0x20]
-    {0x0a1, 1, HoleKind::kFrame, 0xd8}, // mov r9, qword ptr [rbp - 0x28]
+    {0x02e, 1, HoleKind::kFrame, 0xf8},
+    {0x051, 1, HoleKind::kFrame, 0x88},
+    {0x05a, 4, HoleKind::kVehicle, 0x29c},
+    {0x060, 1, HoleKind::kFrame, 0x80},
+    {0x08f, 1, HoleKind::kFrame, 0xe8},
+    {0x098, 1, HoleKind::kFrame, 0xe0},
+    {0x0a1, 1, HoleKind::kFrame, 0xd8},
     {0x0ac, 4, HoleKind::kCall, 0x0},
-    {0x0b3, 4, HoleKind::kBody, 0x718}, // cmp qword ptr [rbx + 0x718], 0
-    {0x0c3, 4, HoleKind::kBody, 0x460}, // mov r14d, dword ptr [rbx + 0x460]
-    {0x0ca, 1, HoleKind::kFrame, 0x80}, // movzx esi, byte ptr [rbp - 0x80]
-    {0x0ce, 1, HoleKind::kFrame, 0xb8}, // mov r15, qword ptr [rbp - 0x48]
-    {0x0db, 4, HoleKind::kBody, 0x45c}, // mov eax, dword ptr [rbx + 0x45c]
-    {0x0e5, 4, HoleKind::kBody, 0x458}, // div dword ptr [rbx + 0x458]
-    {0x0ec, 4, HoleKind::kBody, 0x450}, // mov rax, qword ptr [rbx + 0x450]
+    {0x0b3, 4, HoleKind::kBody, 0x718},
+    {0x0c3, 4, HoleKind::kBody, 0x460},
+    {0x0ca, 1, HoleKind::kFrame, 0x80},
+    {0x0ce, 1, HoleKind::kFrame, 0xb8},
+    {0x0db, 4, HoleKind::kBody, 0x45c},
+    {0x0e5, 4, HoleKind::kBody, 0x458},
+    {0x0ec, 4, HoleKind::kBody, 0x450},
     {0x0fa, 4, HoleKind::kBody, 0x5d0},
     {0x101, 4, HoleKind::kBody, 0x14d0},
-    {0x108, 4, HoleKind::kBody, 0x720}, // lea r9, [rbx + 0x720]
-    {0x10f, 1, HoleKind::kFrame, 0x28}, // mov rax, qword ptr [rbp + 0x28]
-    {0x123, 1, HoleKind::kFrame, 0xc8}, // mov rax, qword ptr [rbp - 0x38]
-    {0x13f, 1, HoleKind::kFrame, 0x18}, // mov rax, qword ptr [rbp + 0x18]
-    {0x14b, 1, HoleKind::kFrame, 0x10}, // mov rax, qword ptr [rbp + 0x10]
-    {0x157, 1, HoleKind::kFrame, 0x30}, // mov rax, qword ptr [rbp + 0x30]
-    {0x163, 1, HoleKind::kFrame, 0x20}, // mov rax, qword ptr [rbp + 0x20]
-    {0x174, 1, HoleKind::kFrame, 0xe0}, // mov rax, qword ptr [rbp - 0x20]
-    {0x17c, 4, HoleKind::kBody, 0x147c}, // mov eax, dword ptr [rbx + 0x147c]
-    {0x186, 4, HoleKind::kBody, 0x264}, // mov eax, dword ptr [rbx + 0x264]
-    {0x196, 1, HoleKind::kFrame, 0xe8}, // mov rax, qword ptr [rbp - 0x18]
-    {0x1a4, 1, HoleKind::kFrame, 0xd8}, // mov rax, qword ptr [rbp - 0x28]
-    {0x1ad, 1, HoleKind::kFrame, 0xd0}, // mov rax, qword ptr [rbp - 0x30]
-    {0x1c1, 4, HoleKind::kBody, 0x718}, // mov rax, qword ptr [rbx + 0x718]
-    {0x1cd, 1, HoleKind::kFrame, 0x98}, // mov r9, qword ptr [rbp - 0x68]
+    {0x108, 4, HoleKind::kBody, 0x720},
+    {0x10f, 1, HoleKind::kFrame, 0x28},
+    {0x123, 1, HoleKind::kFrame, 0xc8},
+    {0x13f, 1, HoleKind::kFrame, 0x18},
+    {0x14b, 1, HoleKind::kFrame, 0x10},
+    {0x157, 1, HoleKind::kFrame, 0x30},
+    {0x163, 1, HoleKind::kFrame, 0x20},
+    {0x174, 1, HoleKind::kFrame, 0xe0},
+    {0x17c, 4, HoleKind::kBody, 0x147c},
+    {0x186, 4, HoleKind::kBody, 0x264},
+    {0x196, 1, HoleKind::kFrame, 0xe8},
+    {0x1a4, 1, HoleKind::kFrame, 0xd8},
+    {0x1ad, 1, HoleKind::kFrame, 0xd0},
+    {0x1c1, 4, HoleKind::kBody, 0x718},
+    {0x1cd, 1, HoleKind::kFrame, 0x98},
     {0x1d1, 1, HoleKind::kFrame, 0xf0},
     {0x1d5, 1, HoleKind::kFrame, 0x38},
-    {0x1d9, 4, HoleKind::kTickSlot, 0x358}, // call qword ptr [r10 + 0x358]
-    {0x1e7, 1, HoleKind::kFrame, 0xf8}, // mov rsi, qword ptr [rbp - 8]
-    {0x1eb, 1, HoleKind::kFrame, 0x88}, // mov r15d, dword ptr [rbp - 0x78]
-    {0x1ef, 1, HoleKind::kFrame, 0xb8}, // mov rdi, qword ptr [rbp - 0x48]
-    {0x1f3, 1, HoleKind::kFrame, 0x98}, // mov r14, qword ptr [rbp - 0x68]
-    {0x1fa, 1, HoleKind::kFrame, 0x88}, // mov dword ptr [rbp - 0x78], r15d
-    {0x207, 1, HoleKind::kFrame, 0x84}, // mov ecx, dword ptr [rbp - 0x7c]
-    {0x20c, 1, HoleKind::kFrame, 0x84}, // mov dword ptr [rbp - 0x7c], ecx
+    {0x1d9, 4, HoleKind::kTickSlot, 0x358},
+    {0x1e7, 1, HoleKind::kFrame, 0xf8},
+    {0x1eb, 1, HoleKind::kFrame, 0x88},
+    {0x1ef, 1, HoleKind::kFrame, 0xb8},
+    {0x1f3, 1, HoleKind::kFrame, 0x98},
+    {0x1fa, 1, HoleKind::kFrame, 0x88},
+    {0x207, 1, HoleKind::kFrame, 0x84},
+    {0x20c, 1, HoleKind::kFrame, 0x84},
 };
 
 inline constexpr uint8_t kZone33[0x1ac] = {
@@ -131,12 +131,27 @@ inline constexpr uint8_t kZone33[0x1ac] = {
     0x30, 0x03, 0x00, 0x00, 0x3b, 0xf0, 0x0f, 0x82, 0x75, 0xfe, 0xff, 0xff,
 };
 inline constexpr Hole kZone33Holes[] = {
-    {0x070, 4, HoleKind::kVehicle, 0x29c}, // movzx r8d, byte ptr [rbx + 0x29c]
+    {0x006, 1, HoleKind::kFrame, 0xa8},
+    {0x00f, 1, HoleKind::kFrame, 0xb0},
+    {0x070, 4, HoleKind::kVehicle, 0x29c},
+    {0x086, 1, HoleKind::kFrame, 0x10},
+    {0x092, 1, HoleKind::kFrame, 0x40},
+    {0x0ab, 1, HoleKind::kFrame, 0xa0},
+    {0x0c5, 1, HoleKind::kFrame, 0xc8},
+    {0x0ce, 1, HoleKind::kFrame, 0xb8},
+    {0x0dc, 1, HoleKind::kFrame, 0xe0},
+    {0x0e5, 1, HoleKind::kFrame, 0x18},
+    {0x0ee, 1, HoleKind::kFrame, 0x48},
+    {0x0f7, 1, HoleKind::kFrame, 0xd8},
+    {0x105, 1, HoleKind::kFrame, 0x98},
+    {0x10e, 1, HoleKind::kFrame, 0x00},
+    {0x112, 1, HoleKind::kFrame, 0xd0},
+    {0x116, 1, HoleKind::kFrame, 0xf0},
     {0x11b, 4, HoleKind::kCall, 0x0},
+    {0x14a, 1, HoleKind::kFrame, 0xe8},
     {0x15d, 4, HoleKind::kCall, 0x0},
 };
 
-// Values the original build reads from these fields; the running build's are what decode() found at the same places.
 inline constexpr uint32_t kOrigVehicleFlag = 0x29c, kOrigScene = 0x718, kOrigPartsData = 0x450, kOrigPartsCap = 0x458,
                           kOrigPartsHead = 0x45c, kOrigPartsCount = 0x460, kOrigArg6 = 0x720, kOrigArg10 = 0x14d0,
                           kOrigArg12 = 0x5d0, kOrigArg13 = 0x264, kOrigArg14 = 0x147c, kOrigTickSlot = 0x358;
@@ -154,9 +169,6 @@ struct Layout {
     int frame(int original) const { return original >= -0x80 && original < 0x80 ? frame_at[original + 0x80] : kNoSlot; }
 };
 
-// Compares `code` (`avail` readable bytes; it runs at `address`) with a template. Holes of one kind and original value
-// must read the same everywhere; values[] gets each hole's value (disp8 sign-extended, kCall: the call's target).
-// nullptr = matches, else what differs.
 inline const char* match(const uint8_t* code, size_t avail, uintptr_t address, const uint8_t* tmpl, size_t size,
                          const Hole* holes, size_t nholes, int64_t* values)
 {
@@ -237,16 +249,54 @@ inline const char* decode(const uint8_t* code, size_t avail, uintptr_t address, 
     return nullptr;
 }
 
-// zone 0x33's loop: its vehicle flag field must be loop 0x32's; *body_pass / *water get its two calls' targets
-inline const char* decode_zone33(const uint8_t* code, size_t avail, uintptr_t address, const Layout& loop, uintptr_t* body_pass,
-                                 uintptr_t* water)
+// Zone 0x33's loop as read from the code: its two calls and its frame slots (the dedicated server's frame is laid out
+// differently, as for loop 0x32: 1.15.32's server reads most slots 8 bytes lower).
+struct Zone33 {
+    uintptr_t body_pass = 0, water = 0;
+    int frame_at[256];
+    int frame(int original) const { return original >= -0x80 && original < 0x80 ? frame_at[original + 0x80] : Layout::kNoSlot; }
+};
+
+inline const char* decode_zone33(const uint8_t* code, size_t avail, uintptr_t address, const Layout& loop, Zone33& out)
 {
     constexpr size_t n = sizeof kZone33Holes / sizeof kZone33Holes[0];
     int64_t v[n] = {};
     if (const char* why = match(code, avail, address, kZone33, sizeof kZone33, kZone33Holes, n, v)) return why;
-    if (static_cast<uint32_t>(v[0]) != loop.veh_flag) return "zone 0x33 reads another vehicle field than loop 0x32";
-    *body_pass = static_cast<uintptr_t>(v[1]);
-    *water = static_cast<uintptr_t>(v[2]);
+    Zone33 z{};
+    for (int& f : z.frame_at) f = Layout::kNoSlot;
+    int calls = 0;
+    for (size_t k = 0; k < n; k++) {
+        const Hole& x = kZone33Holes[k];
+        switch (x.kind) {
+        case HoleKind::kVehicle:
+            if (static_cast<uint32_t>(v[k]) != loop.veh_flag) return "zone 0x33 reads another vehicle field than loop 0x32";
+            break;
+        case HoleKind::kCall: (calls++ ? z.water : z.body_pass) = static_cast<uintptr_t>(v[k]); break;
+        case HoleKind::kFrame: {
+            const int original = static_cast<int8_t>(static_cast<uint8_t>(x.original));
+            for (int s = 0; s < 256; s++)
+                if (z.frame_at[s] == static_cast<int>(v[k]) && s != original + 0x80) return "two frame slots read as one";
+            z.frame_at[original + 0x80] = static_cast<int>(v[k]);
+            break;
+        }
+        default: return "unexpected hole";
+        }
+    }
+    for (int s = 0; s < 256; s++)
+        if (z.frame_at[s] != Layout::kNoSlot && loop.frame_at[s] != Layout::kNoSlot && z.frame_at[s] != loop.frame_at[s])
+            return "zone 0x33 reads a frame slot of loop 0x32 at another place";
+    if (z.frame(-0x60) != -0x60) return "zone 0x33's frame ring isn't the one the patched bytes clear";
+    if (!z.body_pass || !z.water || z.body_pass == z.water) return "zone 0x33's calls aren't two functions";
+    out = z;
+    return nullptr;
+}
+inline const char* decode_zone33(const uint8_t* code, size_t avail, uintptr_t address, const Layout& loop, uintptr_t* body_pass,
+                                 uintptr_t* water)
+{
+    Zone33 z;
+    if (const char* why = decode_zone33(code, avail, address, loop, z)) return why;
+    *body_pass = z.body_pass;
+    *water = z.water;
     return nullptr;
 }
 
@@ -305,7 +355,6 @@ inline const char* decode_rope(const uint8_t* tick, size_t n, Links& out)
     uint32_t a = 0, b = 0;
     int na = 0, nb = 0, ncmp = 0;
     for (size_t i = 0; i + 13 <= n; i++) {
-        // mov rcx,[rcx+A] / mov rcx,[rbx+B]; test rcx,rcx; je rel32
         if (fn_is(tick + i, 0x48, 0x8b) && (tick[i + 2] == 0x89 || tick[i + 2] == 0x8b) && tick[i + 7] == 0x48 &&
             tick[i + 8] == 0x85 && tick[i + 9] == 0xc9 && tick[i + 10] == 0x0f && tick[i + 11] == 0x84) {
             const uint32_t x = u32_at(tick + i + 3);
@@ -318,7 +367,7 @@ inline const char* decode_rope(const uint8_t* tick, size_t n, Links& out)
     }
     if (na != 1 || !nb || b != a + 8 || b >= 0x4000) return "the rope hook tick doesn't read its two partners as audited";
     for (size_t i = 0; i + 7 <= n; i++)
-        if (tick[i] == 0x48 && tick[i + 1] == 0x39 && tick[i + 2] == 0x99) { // cmp [rcx+X], rbx: the partner points back
+        if (tick[i] == 0x48 && tick[i + 1] == 0x39 && tick[i + 2] == 0x99) {
             if (u32_at(tick + i + 3) != b) return "the rope hook tick compares another partner field";
             ++ncmp;
         }
@@ -331,7 +380,6 @@ inline const char* decode_connector_networks(const uint8_t* link, size_t nl, con
 {
     uint32_t slot = 0, peer = 0;
     int n = 0;
-    // lea rax,[rcx+S]; mov [rdi+P],rax; lea rax,[rdi+S]; mov [rcx+P],rax: both sides' electric peers
     static const uint8_t op[4][3] = {{0x48, 0x8d, 0x81}, {0x48, 0x89, 0x87}, {0x48, 0x8d, 0x87}, {0x48, 0x89, 0x81}};
     for (size_t i = 0; i + 28 <= nl; i++) {
         bool hit = true;
@@ -344,8 +392,6 @@ inline const char* decode_connector_networks(const uint8_t* link, size_t nl, con
         ++n;
     }
     if (!n || slot >= 0x4000 || peer >= 0x4000) return "the connector link doesn't set its electric peers as audited";
-    // mov rax,[rbx+P]; test rax,rax; je rel8; cmp [rax+D],r14 (P = the torque peer, which points at the partner's
-    // torque slot P - D) and mov rcx,[rbx+PARTNER]; mov rax,[rcx+P]
     uint32_t tpeer = 0, tdelta = 0;
     int nt = 0, np = 0;
     for (size_t i = 0; i + 15 <= nu; i++) {

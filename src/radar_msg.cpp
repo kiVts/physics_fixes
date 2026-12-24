@@ -3,6 +3,7 @@
 #include "hooks.h"
 #include "log.h"
 #include "ring_segments.h"
+#include "stub_frame.h"
 #include "sdk.h"
 
 #include <windows.h>
@@ -51,6 +52,9 @@ Ring ring_at(uint8_t* p)
     return r;
 }
 uint8_t* ring_get(const Ring& r, uint32_t i) { return r.data[(r.first + i) % r.cap]; }
+// Entries but no capacity, or more entries than capacity: freed or half-rebuilt memory, not a ring. Walked as empty
+// (ring_get would divide by zero), and the vehicle's result isn't cached.
+bool ring_bad(const Ring& r) { return r.count && (!r.cap || r.count > r.cap); }
 
 struct Cached {
     std::vector<uint8_t*> components; // every body's components in walk order, with a nullptr after each body
@@ -75,26 +79,36 @@ ULONGLONG g_window = 0;
 uint64_t g_window_tsc = 0;
 
 // O(bodies): every body's component ring header. Equal shape within one batch = flags still set, nothing to do.
-void read_shape(uint8_t* bodies_ring, std::vector<uint64_t>& out)
+// false: a ring isn't one (ring_bad).
+bool read_shape(uint8_t* bodies_ring, std::vector<uint64_t>& out)
 {
     out.clear();
     Ring bodies = ring_at(bodies_ring);
     out.push_back(reinterpret_cast<uint64_t>(bodies.data) ^ (uint64_t(bodies.count) << 48));
+    if (ring_bad(bodies)) return false;
+    bool ok = true;
     for (uint32_t b = 0; b < bodies.count; b++) {
         Ring comps = ring_at(ring_get(bodies, b) + g_body_components);
         out.push_back(reinterpret_cast<uint64_t>(comps.data));
         out.push_back(uint64_t(comps.cap) | uint64_t(comps.first) << 32);
         out.push_back(comps.count);
+        if (ring_bad(comps)) ok = false;
     }
+    return ok;
 }
 
-void read_components(uint8_t* bodies_ring, std::vector<uint8_t*>& out)
+// false: a ring isn't one (ring_bad); its components are left out.
+bool read_components(uint8_t* bodies_ring, std::vector<uint8_t*>& out)
 {
     out.clear();
     Ring bodies = ring_at(bodies_ring);
+    if (ring_bad(bodies)) return false;
+    bool ok = true;
     for (uint32_t b = 0; b < bodies.count; b++) {
         Ring comps = ring_at(ring_get(bodies, b) + g_body_components);
-        if (comps.count && (comps.first >= comps.cap || comps.count > comps.cap)) {
+        if (ring_bad(comps)) {
+            ok = false;
+        } else if (comps.count && comps.first >= comps.cap) {
             for (uint32_t c = 0; c < comps.count; c++) out.push_back(ring_get(comps, c));
         } else {
             for (const auto part : physics::ring_segments(comps.data, comps.cap, comps.first, comps.count))
@@ -102,6 +116,7 @@ void read_components(uint8_t* bodies_ring, std::vector<uint8_t*>& out)
         }
         out.push_back(nullptr);
     }
+    return ok;
 }
 
 // The game's walk: radar cast results in order (flags not set here).
@@ -150,8 +165,8 @@ void __fastcall radar_message(uint8_t* game, uint8_t* msg)
     if (!bodies) return;
     if (!g_batch_seen.insert(vehicle).second) g_repeat++;
 
-    read_shape(bodies, g_shape);
-    if (!g_cache_off) {
+    const bool shape_ok = read_shape(bodies, g_shape);
+    if (!g_cache_off && shape_ok) {
         auto it = g_cache.find(vehicle);
         if (it != g_cache.end() && it->second.batch == g_batch_id && it->second.shape == g_shape) {
             g_skipped++; // flagged earlier in this batch, same components: setting 1 again changes nothing
@@ -159,7 +174,14 @@ void __fastcall radar_message(uint8_t* game, uint8_t* msg)
             return;
         }
     }
-    read_components(bodies, g_scratch);
+    if (!read_components(bodies, g_scratch) || !shape_ok) {
+        // a ring that isn't one (ring_bad): the walk without it, nothing cached for this vehicle
+        g_cache.erase(vehicle);
+        walk(g_scratch, g_scratch_radars);
+        for (uint8_t* r : g_scratch_radars) r[kRadarFlag] = 1;
+        g_cycles += __rdtsc() - t0;
+        return;
+    }
     std::vector<uint8_t*>* radars = nullptr;
     if (!g_cache_off) {
         auto it = g_cache.find(vehicle);
@@ -256,7 +278,7 @@ struct ServerCase {
     int type = 0;              // its message number
     uintptr_t done = 0, find = 0, valid = 0;
     uint32_t vehicles = 0, def_type = 0, components = 0;
-    uint8_t game_reg = 0; // 0xE9 = mov rcx, r13; 0xE1 = mov rcx, r12 (third byte of 4C 89 ModRM)
+    uint8_t game_reg = 0;
 };
 
 // The radar case at t, if t is one: its offsets, calls and done label (else false).
@@ -265,8 +287,8 @@ bool read_case(uintptr_t t, uintptr_t fn, uintptr_t end, ServerCase* c)
     const uint8_t* p = reinterpret_cast<const uint8_t*>(t);
     if (t < fn || t + 0x100 > end || p[0] != 0x49 || p[1] != 0x8D) return false;
     int n = 0;
-    if (p[2] == 0x8C && p[3] == 0x24) c->game_reg = 0xE1, n = 4; // lea rcx,[r12+G]
-    else if (p[2] == 0x8D) c->game_reg = 0xE9, n = 3;            // lea rcx,[r13+G]
+    if (p[2] == 0x8C && p[3] == 0x24) c->game_reg = 0xE1, n = 4;
+    else if (p[2] == 0x8D) c->game_reg = 0xE9, n = 3;
     else return false;
     c->vehicles = u32_at(p + n);
     p += n + 4;
@@ -274,7 +296,7 @@ bool read_case(uintptr_t t, uintptr_t fn, uintptr_t end, ServerCase* c)
     static const uint8_t b[] = {0x48, 0x8B, 0xD8, 0x48, 0x85, 0xC0, 0x0F, 0x84};
     static const uint8_t d[] = {0x48, 0x8B, 0xC8, 0xE8};
     static const uint8_t e[] = {0x84, 0xC0, 0x0F, 0x84};
-    static const uint8_t f[] = {0x48, 0x8D, 0x4B, 0x08, 0xE8}; // lea rcx,[rbx+8]; call (mov rax,[rcx]; ret)
+    static const uint8_t f[] = {0x48, 0x8D, 0x4B, 0x08, 0xE8};
     if (memcmp(p, a, sizeof a)) return false;
     c->find = reinterpret_cast<uintptr_t>(p + 8) + rel32_at(p + 4);
     p += 8;
@@ -302,7 +324,7 @@ bool read_case(uintptr_t t, uintptr_t fn, uintptr_t end, ServerCase* c)
         !find_once(w, we, {0xC6, 0x80, 0xD8, 0x06, 0x00, 0x00, 0x01}))
         return false;
     const uint8_t* cmp = nullptr;
-    for (const uint8_t* q = w; q + 7 <= we; q++) // cmp dword [rcx+X], imm8
+    for (const uint8_t* q = w; q + 7 <= we; q++)
         if (q[0] == 0x83 && q[1] == 0xB9 && q[6] == kRadarType) {
             if (cmp) return false;
             cmp = q;
@@ -334,7 +356,6 @@ bool find_server_case(uintptr_t fn, ServerCase* out)
         jt = q;
     }
     if (!jt) return false;
-    // the entry count: cmp ecx, N (then ja default) right before
     const uint8_t* cmp = nullptr;
     for (const uint8_t* q = jt - 0x20; q < jt; q++)
         if (q[0] == 0x81 && q[1] == 0xF9) cmp = q;
@@ -365,7 +386,7 @@ bool install()
     uintptr_t base = game_base();
     uint32_t* entry = nullptr;
     uintptr_t done = 0;
-    uint8_t game_reg = 0xE9; // mov rcx, r13
+    uint8_t game_reg = 0xE9;
     const bool server = dedicated_server();
     if (server || game_build() >= kGameBuild_1_15_28) {
         const uintptr_t apply = game_live(kApplyMessages);
@@ -421,15 +442,20 @@ bool install()
     };
     emit({0x4C, 0x89, game_reg});
     emit({0x48, 0x89, 0xC2});
-    emit({0x48, 0x83, 0xEC, 0x20});
+    uint8_t* frame = nullptr;
+    p = stub_frame::enter(p, static_cast<uint64_t>(done), &frame);
     emit({0x48, 0xB8});
     emit64(reinterpret_cast<uint64_t>(&radar_message));
     emit({0xFF, 0xD0});
-    emit({0x48, 0x83, 0xC4, 0x20});
+    p = stub_frame::leave(p);
+    uint8_t* frame_end = p;
     emit({0x48, 0xB8});
     emit64(static_cast<uint64_t>(done));
     emit({0xFF, 0xE0});
     FlushInstructionCache(GetCurrentProcess(), stub, p - stub);
+    stub_frame::Table unwind(stub, stub + 2048, stub + 4096, 1);
+    unwind.add(frame, frame_end, stub_frame::frame_info(unwind));
+    if (!unwind.commit()) swlog("radar msgs: the stub's unwind data couldn't be registered");
 
     DWORD old;
     if (!VirtualProtect(entry, 4, PAGE_EXECUTE_READWRITE, &old)) return false;

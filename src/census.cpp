@@ -29,7 +29,7 @@ constexpr size_t kCompoundTree = 0x80, kDbvtLeaves = 0x14;
 
 using Step_t = int(__fastcall*)(void* world, double time_step, int max_sub_steps, double fixed_time_step);
 Step_t g_orig = nullptr;
-bool g_log = true; // [census] enabled: the "step 5s" / "census 5s" lines (the hook itself always runs)
+bool g_log = true;
 
 uint64_t g_calls = 0, g_substeps = 0, g_cycles = 0, g_max_cycles = 0;
 ULONGLONG g_window_start = 0;
@@ -178,8 +178,6 @@ bool read_array(const uint8_t* world, int& n, const uint8_t* const*& data)
     }
 }
 
-// "census by distance": vehicles, bodies, parts and characters in rings around the nearest player (lod.cpp: you and every
-// remote player). A vehicle is the joined bodies of one group (or a lone body); it counts in the ring of its biggest body.
 void log_rings(const Census& c, const std::map<int, int>& group_sizes)
 {
     double players[kMaxPlayers][3];
@@ -319,6 +317,7 @@ void take_census(const void* world_ptr)
 }
 
 std::atomic<int> g_in_step{0}; // stepSimulation calls running (any scene)
+std::atomic<uint64_t> g_step_starts{0}; // stepSimulation calls begun (serialize.cpp's share_tick: one per tick)
 
 int __fastcall step_detour(void* world, double time_step, int max_sub_steps, double fixed_time_step)
 {
@@ -326,7 +325,9 @@ int __fastcall step_detour(void* world, double time_step, int max_sub_steps, dou
     // the return value.
     if (catchup_skip_step(world)) return 0;
     g_in_step.fetch_add(1, std::memory_order_acq_rel);
+    g_step_starts.fetch_add(1, std::memory_order_acq_rel);
     lod_step_begin(world); // players and the far rule for this step (lod.cpp)
+    crew_pin_step_begin(world); // client: far seated crew pinned (crew_pin.cpp; after lod's characters)
     narrowphase_step_begin(world); // dedicated server: the near callback (narrowphase.cpp)
     ULONGLONG now = GetTickCount64();
     DWORD tid = GetCurrentThreadId();
@@ -356,12 +357,15 @@ int __fastcall step_detour(void* world, double time_step, int max_sub_steps, dou
         g_calls = g_substeps = g_cycles = g_max_cycles = 0;
     }
     world_step_begin(world); // vehicle groups for this step (narrowphase "J" pairs)
+    census_kinds_step_begin(world);
     if (!catchup_scanned_this_step()) puppet_step_begin(world); // client: which characters are puppets this step (puppet_cull.cpp)
     touch_step_begin(world); // client: what your character touches (network_fixes)
     broadphase_step_begin(world);
     box_contacts_step_begin(world); // closed-form box vs capsule / sphere into the dispatcher (box_contact.cpp)
     fixed_time_step = network_fixed_step(time_step, max_sub_steps, fixed_time_step); // client: finer steps while pushing
     far_physics_step_begin(world, time_step, max_sub_steps, fixed_time_step); // after the groups and the players
+    frozen_hold_before_step(world); // client: frozen far vehicles' wheel spheres held, woken ones back (frozen_hold.cpp)
+    fallen_trunks_before_step(world); // client: trunks put where the host's rest (fallen_trees.cpp, trunk sync)
     uint64_t t0 = __rdtsc();
     character_launch_begin(world,time_step,fixed_time_step);
     int steps = g_orig(world, time_step, max_sub_steps, fixed_time_step);
@@ -371,6 +375,9 @@ int __fastcall step_detour(void* world, double time_step, int max_sub_steps, dou
     far_physics_step_end(world, steps, cyc);
     if (steps >= 0) puppet_step_end(); // where each character was left (puppet_cull.cpp)
     sanity_after_step(world);
+    fall_guard_after_step(world);
+    rider_watch_after_step();
+    connector_query_log();
     g_in_step.fetch_sub(1, std::memory_order_acq_rel);
     g_calls++;
     g_substeps += steps > 0 ? steps : 0;
@@ -395,3 +402,4 @@ HookRegistrar reg{{"census", /*needs_known_build=*/true, &install}};
 } // namespace
 
 bool physics_step_running() { return g_in_step.load(std::memory_order_acquire) != 0; }
+uint64_t physics_step_starts() { return g_step_starts.load(std::memory_order_acquire); }

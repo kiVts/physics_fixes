@@ -104,7 +104,7 @@ inline Wav parse_wav(const uint8_t* p, size_t n, Pcm* out)
 
 inline int out_frames(int frames, int rate, double base_rate)
 {
-    if (rate == 44100) return frames; // cmp r8d, 0xac44: no resampling
+    if (rate == 44100) return frames;
     const double step = double(uint32_t(rate)) / base_rate;
     const int n = int(double(frames) / step); // cvttsd2si
     return n < 1 ? 1 : n;
@@ -225,7 +225,6 @@ inline std::vector<uintptr_t> strings_in(Section sec, const char* s)
     return out;
 }
 
-// Where a disp32 that ends its instruction points (rip-relative lea / mov / movzx without an immediate).
 inline uintptr_t rip_target(const uint8_t* disp)
 {
     int32_t d;
@@ -240,8 +239,6 @@ inline bool is_one_of(uintptr_t t, const std::vector<uintptr_t>& targets)
     return false;
 }
 
-// rip-relative operands (modrm mod 00, rm 101, disp32 last in the instruction) in the function [p, p + n) that point at
-// one of `targets`; returns how many.
 inline int rip_refs(const uint8_t* p, size_t n, const std::vector<uintptr_t>& targets)
 {
     int count = 0;
@@ -337,7 +334,6 @@ inline constexpr uint8_t kDecoder[] = {
     0x49, 0x8b, 0x73, 0x40, 0x0f, 0x28, 0x74, 0x24, 0x40, 0x49, 0x8b, 0xe3, 0x41, 0x5f, 0x41, 0x5e,
     0x41, 0x5d, 0x41, 0x5c, 0x5f, 0xc3,
 };
-// Masked rel32 / disp32 fields of kDecoder (4 bytes each).
 inline constexpr size_t kDecoderVorbis = 0x37, kDecoderRate = 0x8a, kDecoderAlloc = 0xcd, kDecoderScale = 0xec,
                         kDecoderFree = 0x201;
 
@@ -365,7 +361,6 @@ inline bool reads_riff(const uint8_t* p, size_t n, uintptr_t image, size_t image
     return false;
 }
 
-// Primary functions in .text with a rip-relative reference (lea / mov, disp32 last) to one of `targets`.
 inline std::vector<uintptr_t> functions_referencing(Section text, const std::vector<uintptr_t>& targets)
 {
     std::vector<uintptr_t> out;
@@ -474,7 +469,7 @@ inline Sites find(uintptr_t image, size_t image_size, uintptr_t add_descriptor_v
         s.missing = "sound file read (its path argument)";
         return s;
     }
-    for (size_t at : matches(read.begin, read.size, "49 8B CC E8 ?? ?? ?? ??")) // mov rcx, r12 (the out buffer); call
+    for (size_t at : matches(read.begin, read.size, "49 8B CC E8 ?? ?? ?? ??"))
         if (s.alloc && rel32_target(read.begin + at + 4) == s.alloc) s.read_resizes_with_alloc = true;
     for (size_t at : matches(read.begin, read.size, "41 0F B6 CF E8 ?? ?? ?? ??")) {
         const uintptr_t t = rel32_target(read.begin + at + 5);
@@ -574,9 +569,12 @@ inline EmbeddedSites find_embedded(uintptr_t image, size_t image_size, uintptr_t
     }
     for (uintptr_t fn : functions_calling(text, remove[0])) {
         const Range r = function_of(fn);
-        if (!r.begin || matches(r.begin, r.size, "80 79 20 00 74 ?? 48 8B 49 ?? E8").empty() ||
-            matches(r.begin, r.size, "48 8B F1").empty())
-            continue;
+        if (!r.begin) continue;
+        const bool zero = !matches(r.begin, r.size, "80 79 20 00 74 ?? 48 8B 49 ?? E8").empty() &&
+                          !matches(r.begin, r.size, "48 8B F1").empty();
+        const bool cleared = !matches(r.begin, r.size, "40 38 69 20 74 ?? 48 8B 49 ?? E8").empty() &&
+                             !matches(r.begin, r.size, "33 ED").empty() && !matches(r.begin, r.size, "48 8B D9").empty();
+        if (!zero && !cleared) continue;
         if (e.teardown_fn && e.teardown_fn != fn) {
             e.missing = "sound manager teardown (two candidates)";
             return e;

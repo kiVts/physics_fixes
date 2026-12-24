@@ -1,5 +1,6 @@
 
 #include "body_contain.h"
+#include "stub_frame.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -7,14 +8,15 @@
 
 #include <windows.h>
 #include <cstring>
+#include <initializer_list>
 
 namespace {
 
 constexpr uintptr_t kPatchRun = 0x140549360, kResumeOrig = 0x140549367, kZoneEnd = 0x140549631;
 constexpr uintptr_t kPatchExit = 0x140549625, kResumeExit = 0x14054962d;
 constexpr uintptr_t kTest = 0x14048e810;
-constexpr uint8_t kRunBytes[7] = {0x45, 0x33, 0xD2, 0x44, 0x89, 0x55, 0x90};       // xor r10d,r10d; mov [rbp-0x70],r10d
-constexpr uint8_t kExitBytes[8] = {0x48, 0x8B, 0x7D, 0xB8, 0x4C, 0x8B, 0x75, 0x98}; // mov rdi,[rbp-0x48]; mov r14,[rbp-0x68]
+constexpr uint8_t kRunBytes[7] = {0x45, 0x33, 0xD2, 0x44, 0x89, 0x55, 0x90};
+constexpr uint8_t kExitBytes[8] = {0x48, 0x8B, 0x7D, 0xB8, 0x4C, 0x8B, 0x75, 0x98};
 constexpr int kCheckEvery = 64;
 constexpr uintptr_t kVehicleFn = 0x140549240; // the function holding the loop (dedicated server: find_server_sites)
 // The vehicle body's fields as the loop reads them (body_contain::read_fields).
@@ -322,55 +324,52 @@ uint8_t* alloc_near(uintptr_t target, size_t size)
 
 void put64(uint8_t* at, uint64_t v) { memcpy(at, &v, 8); }
 
-size_t make_run_stub(uint8_t* m, uintptr_t done, uintptr_t resume, bool server)
-{
-    uint8_t c[] = {
-        0x4C, 0x89, 0xE9,                   // mov rcx, r13
-        0x48, 0x83, 0xEC, 0x20,             // sub rsp, 0x20
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, body_contain_run
-        0xFF, 0xD0,                         // call rax
-        0x48, 0x83, 0xC4, 0x20,             // add rsp, 0x20
-        0x85, 0xC0,                         // test eax, eax
-        0x74, 0x0C,                         // jz original
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, zone end
-        0xFF, 0xE0,                         // jmp rax
-        0x45, 0x33, 0xD2,                   // original: xor r10d, r10d
-        0x44, 0x89, 0x55, 0x90,             //           mov [rbp-0x70], r10d
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
-        0xFF, 0xE0,                         // jmp rax
-    };
-    put64(c + 9, reinterpret_cast<uint64_t>(&body_contain_run));
-    put64(c + 29, done);
-    put64(c + 48, resume);
-    if (!server) {
-        memcpy(m, c, sizeof c);
-        return sizeof c;
+struct Frame {
+    uint8_t* begin = nullptr; // the call's frame (stub_frame.h): [begin, end) for the unwind data
+    uint8_t* end = nullptr;
+};
+struct Emit {
+    uint8_t* p;
+    void b(std::initializer_list<uint8_t> v)
+    {
+        for (uint8_t x : v) *p++ = x;
     }
-    // the server's original path: mov rcx, r13 before the jump back
-    memcpy(m, c, 46);
-    const uint8_t set_rcx[3] = {0x4C, 0x89, 0xE9};
-    memcpy(m + 46, set_rcx, sizeof set_rcx);
-    memcpy(m + 49, c + 46, sizeof c - 46);
-    return sizeof c + sizeof set_rcx;
+    void q(uint64_t v) { put64(p, v), p += 8; }
+};
+
+size_t make_run_stub(uint8_t* m, uintptr_t done, uintptr_t resume, bool server, Frame* f)
+{
+    Emit e{m};
+    e.b({0x4C, 0x89, 0xE9});
+    e.p = stub_frame::enter(e.p, resume, &f->begin); // return address: the loop (resume)
+    e.b({0x48, 0xB8}), e.q(reinterpret_cast<uint64_t>(&body_contain_run));
+    e.b({0xFF, 0xD0});
+    f->end = e.p = stub_frame::leave(e.p);
+    e.b({0x85, 0xC0});
+    e.b({0x74, 0x0C});                          // jz original
+    e.b({0x48, 0xB8}), e.q(done);
+    e.b({0xFF, 0xE0});
+    e.b({0x45, 0x33, 0xD2});
+    e.b({0x44, 0x89, 0x55, 0x90});
+    if (server) e.b({0x4C, 0x89, 0xE9});
+    e.b({0x48, 0xB8}), e.q(resume);
+    e.b({0xFF, 0xE0});
+    return size_t(e.p - m);
 }
 
-size_t make_exit_stub(uint8_t* m, uintptr_t resume)
+size_t make_exit_stub(uint8_t* m, uintptr_t resume, Frame* f)
 {
-    uint8_t c[] = {
-        0x4C, 0x89, 0xE9,                   // mov rcx, r13
-        0x48, 0x83, 0xEC, 0x20,             // sub rsp, 0x20
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, body_contain_after
-        0xFF, 0xD0,                         // call rax
-        0x48, 0x83, 0xC4, 0x20,             // add rsp, 0x20
-        0x48, 0x8B, 0x7D, 0xB8,             // mov rdi, [rbp-0x48]
-        0x4C, 0x8B, 0x75, 0x98,             // mov r14, [rbp-0x68]
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
-        0xFF, 0xE0,                         // jmp rax
-    };
-    put64(c + 9, reinterpret_cast<uint64_t>(&body_contain_after));
-    put64(c + 33, resume);
-    memcpy(m, c, sizeof c);
-    return sizeof c;
+    Emit e{m};
+    e.b({0x4C, 0x89, 0xE9});
+    e.p = stub_frame::enter(e.p, resume, &f->begin);
+    e.b({0x48, 0xB8}), e.q(reinterpret_cast<uint64_t>(&body_contain_after));
+    e.b({0xFF, 0xD0});
+    f->end = e.p = stub_frame::leave(e.p);
+    e.b({0x48, 0x8B, 0x7D, 0xB8});
+    e.b({0x4C, 0x8B, 0x75, 0x98});
+    e.b({0x48, 0xB8}), e.q(resume);
+    e.b({0xFF, 0xE0});
+    return size_t(e.p - m);
 }
 
 bool patch_jump(uintptr_t site, const uint8_t* stub, size_t len)
@@ -412,7 +411,6 @@ bool find_server_sites(uintptr_t fn, uintptr_t* run_site, uintptr_t* exit_site)
     static const uint8_t run[] = {0x45, 0x33, 0xD2, 0x44, 0x89, 0x55, 0x90, 0x44, 0x8B, 0x81, 0x30, 0x03, 0x00, 0x00};
     const uint8_t* r = find_once(b, e, run, sizeof run);
     if (!r) return false;
-    // the loop's end: inc r10d; mov [rbp-0x70],r10d; cmp r10d,r8d; jb <into the loop>; then the exit site's reloads
     static const uint8_t end[] = {0x41, 0xFF, 0xC2, 0x44, 0x89, 0x55, 0x90, 0x45, 0x3B, 0xD0, 0x0F, 0x82};
     const uint8_t* x = find_once(r, e, end, sizeof end);
     if (!x || x + sizeof end + 4 + sizeof kExitBytes > e) return false;
@@ -421,7 +419,6 @@ bool find_server_sites(uintptr_t fn, uintptr_t* run_site, uintptr_t* exit_site)
     const uint8_t* back = x + sizeof end + 4 + rel;
     const uint8_t* ex = x + sizeof end + 4;
     if (back <= r || back >= x || memcmp(ex, kExitBytes, sizeof kExitBytes) != 0) return false;
-    // "a +RES = 0": mov qword [rsi+RES], 0
     static const uint8_t clear[] = {0x48, 0xC7, 0x86};
     const uint8_t* c = find_once(r, x, clear, sizeof clear);
     if (!c) return false;
@@ -429,7 +426,6 @@ bool find_server_sites(uintptr_t fn, uintptr_t* run_site, uintptr_t* exit_site)
     memcpy(&res, c + 3, 4);
     memcpy(&zero, c + 7, 4);
     if (zero != 0 || res < 0x800 || res > 0x4000) return false;
-    // its value and velocity at +8 / +0xc.. (movss [rsi+RES+8], xmm0 / [rsi+RES+0xc], xmm7)
     const uint32_t v8 = res + 8, vc = res + 0xc;
     const uint8_t value_store[] = {0xF3, 0x0F, 0x11, 0x86, uint8_t(v8), uint8_t(v8 >> 8), uint8_t(v8 >> 16), uint8_t(v8 >> 24)};
     const uint8_t vel_store[] = {0xF3, 0x0F, 0x11, 0xBE, uint8_t(vc), uint8_t(vc >> 8), uint8_t(vc >> 16), uint8_t(vc >> 24)};
@@ -481,10 +477,16 @@ bool install()
         swlog("body contain: no memory near the game for the stubs; off");
         return true;
     }
-    size_t run_len = make_run_stub(mem, done, resume, server);
+    Frame run_frame, exit_frame;
+    size_t run_len = make_run_stub(mem, done, resume, server, &run_frame);
     uint8_t* exit_stub = mem + ((run_len + 15) & ~size_t(15));
-    make_exit_stub(exit_stub, resume_exit);
+    make_exit_stub(exit_stub, resume_exit, &exit_frame);
     FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    stub_frame::Table unwind(mem, mem + 2048, mem + 4096, 2);
+    const uint8_t* frame_info = stub_frame::frame_info(unwind);
+    unwind.add(run_frame.begin, run_frame.end, frame_info);
+    unwind.add(exit_frame.begin, exit_frame.end, frame_info);
+    if (!unwind.commit()) swlog("body contain: the stubs' unwind data couldn't be registered");
     // exit first: it only acts on armed ticks, which only the run stub creates
     if (!patch_jump(exit_site, exit_stub, sizeof kExitBytes) || !patch_jump(run_site, mem, sizeof kRunBytes)) {
         swlog("body contain: patch FAILED; off");

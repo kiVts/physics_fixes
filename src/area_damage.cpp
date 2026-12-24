@@ -1,6 +1,7 @@
 
 #include "damage_settings.h"
 #include "area_damage.h"
+#include "area_damage_loops.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -29,10 +30,16 @@ uint32_t g_verify = 4096;
 std::atomic<bool> g_exact{false}; // a self-check failed: the game's way from then on
 std::atomic<bool> g_reported{false};
 
-enum Counter { kCalls, kParts, kBlocks, kEntries, kOctree, kChecks, kFallback, kCount };
+enum Counter { kCalls, kParts, kBlocks, kEntries, kOctree, kChecks, kFallback, kLoops, kLoopChecks, kTicks, kCount };
 std::atomic<uint64_t> g_total[kCount];
 
+LoopGame g_loops;
+bool g_loops_on = false;
+uint32_t g_loops_check = 256;
+
 struct Thread {
+    LoopRun around;
+    uint32_t turn = 0;
     Index index;
     Finger finger[2];
     uintptr_t tree[2] = {};
@@ -71,6 +78,13 @@ void maybe_log()
             uint64_t v[kCount];
             for (int i = 0; i < kCount; i++) v[i] = g_total[i].exchange(0);
             const double s = double(now - g_last_log) / 1000.0;
+            LARGE_INTEGER hz;
+            QueryPerformanceFrequency(&hz);
+            if (v[kLoops])
+                swlog("area damage 5s: %.1f calls/s, %.1f/s with the loops done here (%.1f us each), %llu checked against the game's loops%s",
+                      v[kCalls] / s, v[kLoops] / s, 1e6 * double(v[kTicks]) / double(hz.QuadPart) / double(v[kLoops]), static_cast<unsigned long long>(v[kLoopChecks]),
+                      g_exact.load() ? "; SELF-CHECK FAILED earlier: all answers the game's way" : "");
+            if (v[kParts] || !v[kLoops])
             swlog("area damage 5s: %.1f calls/s; per call %.0f part searches, %.0f block searches, %.0f entry lookups, "
                   "%.0f octree lookups answered without scans/DIVs; %llu self-checks passed, %llu answered the game's "
                   "way (lists it can't index)%s",
@@ -114,8 +128,6 @@ int64_t list_find(Thread& t, uintptr_t list, const Ring& r, uint32_t first, uint
     return i;
 }
 
-// The part search: the position of `key` in the part list (header at rbp + list; count = edi, first = r12d as the
-// game's loop uses them), or -1.
 int32_t __fastcall find_part(const Ring* list, uint64_t key, uint32_t count, uint32_t first)
 {
     Thread& t = t_state;
@@ -179,6 +191,43 @@ uint64_t __fastcall octree(uintptr_t tree, const int32_t* key, const uint8_t* sl
     return v;
 }
 
+// --- the loops as a whole ---
+struct Clock {
+    Thread& t;
+    LARGE_INTEGER from;
+    explicit Clock(Thread& thread) : t(thread) { QueryPerformanceCounter(&from); }
+    ~Clock()
+    {
+        LARGE_INTEGER to;
+        QueryPerformanceCounter(&to);
+        t.n[kTicks] += static_cast<uint64_t>(to.QuadPart - from.QuadPart);
+    }
+};
+// A loop begins (true: it is done), or both are over.
+bool __fastcall loop_one(uint8_t* frame, uint8_t* sp)
+{
+    Thread& t = t_state;
+    const Clock clock(t);
+    const bool on = !g_exact.load(std::memory_order_relaxed), check = on && g_loops_check && ++t.turn % g_loops_check == 0;
+    const bool done = t.around.one(g_loops, frame, sp, on, check);
+    t.n[done || check ? kLoops : kFallback]++;
+    return done;
+}
+bool __fastcall loop_two(uint8_t* frame, uint8_t*)
+{
+    Thread& t = t_state;
+    const Clock clock(t);
+    return t.around.two(g_loops, frame);
+}
+bool __fastcall loops_over(uint8_t* frame, uint8_t*)
+{
+    Thread& t = t_state;
+    bool checked = false;
+    if (!t.around.over(g_loops, frame, &checked)) report("the voxels around a hit", 0, 0);
+    t.n[kLoopChecks] += checked;
+    return false;
+}
+
 // --- install ------------------------------------------------------------------------------------------------------
 bool rel32_to(uintptr_t insn_end, uintptr_t target, int32_t* out)
 {
@@ -220,6 +269,12 @@ bool install()
         game_code_missing("area damage (FUN_14049f2b0): its octree / entry lookup or cell constructor isn't the known code");
         return false;
     }
+    g_loops_on = GetPrivateProfileIntW(L"area_damage", L"loops", 1, settings_ini()) != 0;
+    g_loops_check = GetPrivateProfileIntW(L"area_damage", L"loops_check", 256, settings_ini());
+    if (g_loops_on && !find_loops(p, shape->size, s, &g_loops.at)) {
+        g_loops_on = false;
+        swlog("area damage: its loops as a whole weren't found in this code; loops off");
+    }
     g_octree = reinterpret_cast<Octree_t>(oct);
     g_entry = reinterpret_cast<Entry_t>(ent);
 
@@ -229,22 +284,45 @@ bool install()
         return false;
     }
     uint8_t* init_stub = mem;
-    uint8_t* part_stub = mem + 64;
-    uint8_t* block_stub[2] = {mem + 160, mem + 224};
-    uint8_t* oct_thunk = mem + 288;
-    uint8_t* ent_thunk = mem + 336;
-    build_init_stub(init_stub, reinterpret_cast<uint64_t>(&scope_begin), fn + s.init_resume);
-    build_part_stub(part_stub, reinterpret_cast<uint64_t>(&find_part), s.part_list, fn + s.parts_found, fn + s.parts_missing);
+    uint8_t* part_stub = init_stub + kInitStubSize;
+    uint8_t* block_stub[2] = {part_stub + kPartStubSize, part_stub + kPartStubSize + kBlockStubSize};
+    uint8_t* oct_thunk = block_stub[1] + kBlockStubSize;
+    uint8_t* ent_thunk = oct_thunk + kOctreeThunkSize;
+    StubFrame init_f, part_f, block_f[2];
+    build_init_stub(init_stub, reinterpret_cast<uint64_t>(&scope_begin), fn + s.init_resume, &init_f);
+    build_part_stub(part_stub, reinterpret_cast<uint64_t>(&find_part), s.part_list, fn + s.parts_found, fn + s.parts_missing, &part_f);
     for (int k = 0; k < 2; k++)
-        build_block_stub(block_stub[k], reinterpret_cast<uint64_t>(&find_block), fn + s.blocks_found[k], fn + s.blocks_missing[k]);
+        build_block_stub(block_stub[k], reinterpret_cast<uint64_t>(&find_block), fn + s.blocks_found[k], fn + s.blocks_missing[k],
+                         &block_f[k]);
     build_octree_thunk(oct_thunk, reinterpret_cast<uint64_t>(&octree));
-    build_jump_thunk(ent_thunk, reinterpret_cast<uint64_t>(&find_entry));
+    build_jump_thunk(ent_thunk, reinterpret_cast<uint64_t>(&find_entry)); // a tail jump: nothing of it is on the stack
+    uint8_t* loop_stub = ent_thunk + kJumpThunkSize;
+    loop_stub += (16 - reinterpret_cast<uintptr_t>(loop_stub) % 16) % 16;
+    StubFrame loop_f[3];
+    if (g_loops_on) {
+        g_loops.entry = g_entry;
+        g_loops.grow_parts = reinterpret_cast<LoopGame::Grow>(fn + rel32_target(p, g_loops.at.grow_parts + 5));
+        g_loops.grow_blocks = reinterpret_cast<LoopGame::Grow>(fn + rel32_target(p, g_loops.at.grow_blocks + 5));
+        build_loop_stubs(loop_stub, g_loops.at, fn, reinterpret_cast<uint64_t>(&loop_one), reinterpret_cast<uint64_t>(&loop_two), reinterpret_cast<uint64_t>(&loops_over),
+                         loop_f);
+    }
     FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    // the calls' frames, registered before any site jumps here
+    stub_frame::Table unwind(mem, mem + 2048, mem + 4096, 8);
+    const uint8_t* frame_info = stub_frame::frame_info(unwind);
+    unwind.add(init_f.begin, init_f.end, frame_info);
+    unwind.add(part_f.begin, part_f.end, part_frame_info(unwind));
+    for (const StubFrame& f : block_f) unwind.add(f.begin, f.end, frame_info);
+    unwind.add(oct_thunk, oct_thunk + kOctreeThunkCode, octree_thunk_info(unwind));
+    for (const StubFrame& f : loop_f)
+        if (g_loops_on) unwind.add(f.begin, f.end, frame_info);
+    if (!unwind.commit()) swlog("area damage: the stubs' unwind data couldn't be registered");
 
     struct Write {
         size_t at;
         uint8_t bytes[5];
-    } w[8];
+    } w[11];
+    size_t writes = 8;
     auto jump = [&](Write& x, size_t at, const uint8_t* to) {
         x.at = at, x.bytes[0] = 0xE9;
         int32_t rel;
@@ -260,8 +338,16 @@ bool install()
         swlog("area damage: stubs out of reach; off");
         return false;
     }
-    for (const Write& x : w) // mod init: the game isn't running this code yet
-        if (!swml4::patch::write_code(reinterpret_cast<void*>(fn + x.at), x.bytes, 5)) return false;
+    if (g_loops_on) {
+        g_loops_on = jump(w[8], g_loops.at.two_end, loop_stub + 2 * kLoopStubSize) && jump(w[9], g_loops.at.two, loop_stub + kLoopStubSize) &&
+                     jump(w[10], g_loops.at.one, loop_stub);
+        if (g_loops_on) writes = 11;
+    }
+    for (size_t i = 0; i < writes; i++) // mod init: the game isn't running this code yet
+        if (!swml4::patch::write_code(reinterpret_cast<void*>(fn + w[i].at), w[i].bytes, 5)) return false;
+    if (g_loops_on)
+        swlog("area damage: the voxels around a hit are gone through here (loops at +0x%zx and +0x%zx), every %u. hit by the game's loops too and compared",
+              g_loops.at.one, g_loops.at.two, g_loops_check);
     swlog("area damage: searches answered without scans (%s code; cells, part search +0x%zx, block searches +0x%zx / "
           "+0x%zx, octree and entry lookups; self-check every %u; \"area damage 5s\" lines)",
           shape->builds, s.parts, s.blocks[0], s.blocks[1], g_verify);

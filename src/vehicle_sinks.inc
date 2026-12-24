@@ -248,7 +248,9 @@
 {0x140427390, "c_scene_vehicle_component_weapon::scalar_deleting_destructor"}, // physics event
 {0x14042b3a0, "FUN_14042b3a0"}, // tracer: weapon / rocket queues
 {0x140432fc0, "c_scene_vehicle_component_rx::vfunction93"}, // physics event
+{0x140437570, "c_scene_vehicle_component_solid_rocket tick"},
 {0x14043eae0, "c_scene_vehicle_component_flare_launcher::vfunction108"}, // network event
+{0x14044cb00, "c_scene_vehicle_component_tool tick"},
 {0x14044fd00, "c_scene_vehicle_component_oil_rig::vfunction108"}, // network event
 {0x140454ca0, "FUN_140454ca0"}, // physics event
 {0x1404568e0, "FUN_1404568e0"}, // physics event

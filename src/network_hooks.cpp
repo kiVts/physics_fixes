@@ -1,6 +1,3 @@
-// The multiplayer parts that run inside this mod's physics hooks live in network_fixes (touch_census.cpp there): the
-// touch census, the client's push substeps and contact force, and their traces. This calls them at the same points
-// it always did; without network_fixes the step and the solver are left as they are.
 
 #include "physics_callbacks.h"
 #include "world.h"

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stub_frame.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -81,13 +82,20 @@ inline bool need_cleanup_range(const Ring& groups, uint32_t from, uint32_t to)
 
 class Incremental {
 public:
-    // -1: nothing to remove; otherwise the group index the game's cleanup starts at.
-    int64_t start(const uint8_t* body, const Ring& groups)
+    // -1: nothing to remove; otherwise the group index the game's cleanup starts at. *checked: the groups [first, second)
+    // that were walked in this call and have nothing to remove.
+    int64_t start(const uint8_t* body, const Ring& groups, std::pair<uint32_t, uint32_t>* checked = nullptr)
     {
-        if (groups.count == 0) return -1;
+        if (checked) *checked = {0, 0};
+        if (groups.count == 0) { // a new body too: what is remembered may be of one that was at this address before (its parts are freed)
+            empty(body);
+            return -1;
+        }
         if (!steppable(groups)) return 0;
         Slot& s = lock(body);
-        const int64_t r = answer(s, groups);
+        uint32_t from = 0;
+        const int64_t r = answer(s, groups, from);
+        if (checked) *checked = {from, s.verified};
         s.busy.store(false, std::memory_order_release);
         return r;
     }
@@ -98,40 +106,61 @@ public:
     {
         Slot& s = lock(body);
         s.reset();
-        s.data = nullptr;
         s.busy.store(false, std::memory_order_release);
+    }
+
+    // What is remembered of all bodies, in bytes (for the log and the tests; no body may be checked meanwhile).
+    size_t bytes() const
+    {
+        size_t n = 0;
+        for (const Slot& s : slots_)
+            n += s.groups.capacity() * sizeof(s.groups[0]) + s.entries.capacity() * sizeof(s.entries[0]) +
+                 (s.leaves.capacity() + s.fresh.capacity()) * sizeof(s.leaves[0]);
+        return n;
     }
 
 private:
     struct Slot {
         std::atomic<bool> busy{false};
         const uint8_t* body = nullptr;
-        const uint8_t* data = nullptr; // the group ring as verified
-        uint32_t cap = 0, first = 0, verified = 0;
+        uint32_t verified = 0;
         std::vector<const uint8_t*> groups;
         std::vector<std::pair<const uint8_t*, uint32_t>> entries; // per verified group: its entry ring data, count
         std::vector<const uint8_t*> leaves;                       // open addressing, power of two, nullptr = free
         uint32_t n_leaves = 0;
-        std::vector<const uint8_t*> fresh; // scratch: the new groups' leaves
-        void reset()
+        std::vector<const uint8_t*> fresh; // scratch: one new group's leaves
+        void reset() // gives the memory back: the next body here may be a small one, and there are kSlots of these
         {
             verified = 0;
-            groups.clear(), entries.clear();
-            std::fill(leaves.begin(), leaves.end(), nullptr);
             n_leaves = 0;
+            decltype(groups)().swap(groups);
+            decltype(entries)().swap(entries);
+            decltype(leaves)().swap(leaves);
+            decltype(fresh)().swap(fresh);
         }
     };
     static constexpr size_t kSlots = 1024;
     Slot slots_[kSlots];
 
-    Slot& lock(const uint8_t* body)
+    Slot& take(const uint8_t* body) // the slot this body goes to, whoever's it is
     {
         const size_t h = (reinterpret_cast<uintptr_t>(body) >> 4) * 0x9e3779b97f4a7c15ull >> 54; // 10 bits
         Slot& s = slots_[h & (kSlots - 1)];
         bool expected = false;
         while (!s.busy.compare_exchange_weak(expected, true, std::memory_order_acquire)) expected = false;
+        return s;
+    }
+    Slot& lock(const uint8_t* body)
+    {
+        Slot& s = take(body);
         if (s.body != body) s.body = body, s.reset();
         return s;
+    }
+    void empty(const uint8_t* body) // (most bodies, every tick: another one's slot stays as it is)
+    {
+        Slot& s = take(body);
+        if (s.body == body && s.verified) s.reset();
+        s.busy.store(false, std::memory_order_release);
     }
 
     static void add_leaf(Slot& s, const uint8_t* leaf)
@@ -154,10 +183,10 @@ private:
         s.n_leaves++;
     }
 
-    int64_t answer(Slot& s, const Ring& groups)
+    int64_t answer(Slot& s, const Ring& groups, uint32_t& from)
     {
         // the verified groups: still the same objects?
-        bool same = s.data == groups.data && s.cap == groups.cap && s.first == groups.first && groups.count >= s.verified;
+        bool same = groups.count >= s.verified;
         uint32_t gi = groups.first % groups.cap;
         for (uint32_t g = 0; same && g < s.verified; g++) {
             const uint8_t* group = load<const uint8_t*>(groups.data + size_t(gi) * 8);
@@ -166,44 +195,47 @@ private:
             if (++gi == groups.cap) gi = 0;
         }
         if (!same) s.reset(), gi = groups.first % groups.cap;
+        from = s.verified;
         // their parts: none repaired?
         for (const uint8_t* leaf : s.leaves)
             if (leaf && load<uint32_t>(load<const uint8_t*>(leaf) + kPartDamage) == 0) {
                 s.reset();
+                from = 0;
                 return 0;
             }
-        // the groups added since
-        s.fresh.clear();
-        for (uint32_t g = s.verified; g < groups.count; g++) {
-            const auto* group = load<const Ring*>(groups.data + size_t(gi) * 8);
-            if (group->count <= 1 || !steppable(*group)) return s.verified;
-            uint32_t ei = group->first % group->cap;
-            for (uint32_t e = 0; e < group->count; e++) {
-                const auto* entry = load<const Ring*>(group->data + size_t(ei) * 8);
-                if (entry->count == 0 || !steppable(*entry)) return s.verified;
-                uint32_t bi = entry->first % entry->cap;
-                for (uint32_t b = 0; b < entry->count; b++) {
-                    const uint8_t* leaf = load<const uint8_t*>(entry->data + size_t(bi) * kBlockSize);
-                    if (load<uint32_t>(load<const uint8_t*>(leaf) + kPartDamage) == 0) return s.verified;
-                    s.fresh.push_back(leaf);
-                    if (++bi == entry->cap) bi = 0;
-                }
-                if (++ei == group->cap) ei = 0;
-            }
-            if (++gi == groups.cap) gi = 0;
-        }
-        // nothing to remove: the new groups are verified now
-        gi = (groups.first + s.verified) % groups.cap;
-        for (uint32_t g = s.verified; g < groups.count; g++) {
+        // the groups added since, up to the first that needs the cleanup: nothing to remove in them, so they are verified
+        // now. Their leaves go into the set group by group: a pile-up names the same few thousand parts millions of times.
+        for (; s.verified < groups.count; s.verified++) {
             const uint8_t* group = load<const uint8_t*>(groups.data + size_t(gi) * 8);
             const Ring* r = reinterpret_cast<const Ring*>(group);
+            s.fresh.clear();
+            if (!walk(*r, s.fresh)) return int64_t(s.verified);
+            for (const uint8_t* leaf : s.fresh) add_leaf(s, leaf);
             s.groups.push_back(group);
             s.entries.emplace_back(r->data, r->count);
             if (++gi == groups.cap) gi = 0;
         }
-        for (const uint8_t* leaf : s.fresh) add_leaf(s, leaf);
-        s.data = groups.data, s.cap = groups.cap, s.first = groups.first, s.verified = groups.count;
         return -1;
+    }
+
+    // A group's blocks; false when the cleanup would remove something in it (or its rings aren't plain).
+    static bool walk(const Ring& group, std::vector<const uint8_t*>& leaves)
+    {
+        if (group.count <= 1 || !steppable(group)) return false;
+        uint32_t ei = group.first % group.cap;
+        for (uint32_t e = 0; e < group.count; e++) {
+            const auto* entry = load<const Ring*>(group.data + size_t(ei) * 8);
+            if (entry->count == 0 || !steppable(*entry)) return false;
+            uint32_t bi = entry->first % entry->cap;
+            for (uint32_t b = 0; b < entry->count; b++) {
+                const uint8_t* leaf = load<const uint8_t*>(entry->data + size_t(bi) * kBlockSize);
+                if (load<uint32_t>(load<const uint8_t*>(leaf) + kPartDamage) == 0) return false;
+                leaves.push_back(leaf);
+                if (++bi == entry->cap) bi = 0;
+            }
+            if (++ei == group.cap) ei = 0;
+        }
+        return true;
     }
 };
 
@@ -375,7 +407,7 @@ private:
 struct Site {
     size_t site = 0, cont = 0, flow = 0; // offsets in the function
     uint32_t count = 0;
-    bool index_r12 = false;              // the cleanup's group index register: r12d (1.15.28 on), else r15d
+    bool index_r12 = false;
 };
 
 inline size_t count_of(const uint8_t* p, size_t n, const uint8_t* pat, size_t m)
@@ -425,7 +457,6 @@ inline bool find_site(const uint8_t* fn, size_t avail, Site* s)
     } else {
         return false;
     }
-    // the loop test right before FLOW: mov eax, [r13 + count]; cmp r15d (r12d), eax; jb <back into the cleanup>
     const uint8_t* t = fn + flow - 16;
     if (memcmp(t, t0, 3) != 0 || load<uint32_t>(t + 3) != count || memcmp(t + 7, r12 ? t1_r12 : t1_r15, 5) != 0) return false;
     const int64_t back = int64_t(flow) + load<int32_t>(t + 12);
@@ -444,31 +475,35 @@ inline bool find_site(const uint8_t* fn, size_t avail, Site* s)
     return true;
 }
 
-constexpr size_t kStubSize = 72;
-inline void build_stub(uint8_t* out, uint64_t fn, uint32_t count, uint64_t cont, uint64_t flow, bool index_r12 = false)
+constexpr size_t kStubSize = 96;
+inline void build_stub(uint8_t* out, uint64_t fn, uint32_t count, uint64_t cont, uint64_t flow, bool index_r12 = false,
+                       uint8_t** frame = nullptr, uint8_t** frame_end = nullptr)
 {
-    static const uint8_t code[] = {
-        0x4C, 0x89, 0xE9,                         // 0  mov rcx, r13
-        0x48, 0x83, 0xEC, 0x20,                   // 3  sub rsp, 0x20
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,       // 7  mov rax, fn
-        0xFF, 0xD0,                               // 17 call rax
-        0x48, 0x83, 0xC4, 0x20,                   // 19 add rsp, 0x20
-        0x4C, 0x89, 0xE9,                         // 23 mov rcx, r13
-        0x83, 0xF8, 0xFF,                         // 26 cmp eax, -1
-        0x74, 0x09,                               // 29 je 40
-        0x44, 0x8B, 0xF8,                         // 31 mov r15d, eax
-        0xFF, 0x25, 0x18, 0, 0, 0,                // 34 jmp [rip + 0x18] -> 64 (cont)
-        0x41, 0x8B, 0x85, 0, 0, 0, 0,             // 40 none: mov eax, [r13 + count]
-        0x44, 0x8B, 0xF8,                         // 47 mov r15d, eax
-        0xFF, 0x25, 0x00, 0, 0, 0,                // 50 jmp [rip] -> 56 (flow)
+    uint8_t* p = out;
+    auto emit = [&](std::initializer_list<uint8_t> b) {
+        for (uint8_t x : b) *p++ = x;
     };
-    static_assert(sizeof code == 56, "stub code");
-    memcpy(out, code, sizeof code);
-    memcpy(out + 9, &fn, 8);
-    memcpy(out + 43, &count, 4);
-    memcpy(out + 56, &flow, 8);
-    memcpy(out + 64, &cont, 8);
-    if (index_r12) out[33] = out[49] = 0xE0; // mov r12d, eax (44 8B E0)
+    const uint8_t index = index_r12 ? 0xE0 : 0xF8;
+    uint8_t* f = nullptr;
+    emit({0x4C, 0x89, 0xE9});
+    p = stub_frame::enter(p, flow, &f);
+    emit({0x48, 0xB8});
+    memcpy(p, &fn, 8), p += 8;
+    emit({0xFF, 0xD0});
+    p = stub_frame::leave(p);
+    if (frame) *frame = f;
+    if (frame_end) *frame_end = p;
+    emit({0x4C, 0x89, 0xE9});
+    emit({0x83, 0xF8, 0xFF});
+    emit({0x74, 0x09});                           // je none
+    emit({0x44, 0x8B, index});
+    emit({0xFF, 0x25, 0x18, 0, 0, 0});
+    emit({0x41, 0x8B, 0x85});
+    memcpy(p, &count, 4), p += 4;
+    emit({0x44, 0x8B, index});
+    emit({0xFF, 0x25, 0x00, 0, 0, 0});
+    memcpy(p, &flow, 8), p += 8;
+    memcpy(p, &cont, 8), p += 8;
 }
 
 } // namespace breach_skip

@@ -135,7 +135,6 @@ bool install()
     g_ray = game_ptr<Ray_t>(kRayTest);
     g_stub_data = reinterpret_cast<StubData*>(stub + 2048);
 
-    // mov [rip + data], rsi / mov rax, rain_ray / jmp rax   (tail jump: rain_ray sees the game's own arguments)
     uint8_t* p = stub;
     *p++ = 0x48, *p++ = 0x89, *p++ = 0x35;
     int32_t d = static_cast<int32_t>(reinterpret_cast<uint8_t*>(g_stub_data) - (p + 4));

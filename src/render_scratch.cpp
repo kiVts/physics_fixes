@@ -146,7 +146,6 @@ uint8_t* alloc_near(uintptr_t target)
     return nullptr;
 }
 
-// jmp qword ptr [rip+0]; dq target
 uint8_t* write_stub(uint8_t* at, void* target)
 {
     const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};

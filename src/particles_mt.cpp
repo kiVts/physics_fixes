@@ -1,4 +1,5 @@
 
+#include "cpus.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -164,7 +165,7 @@ bool install()
         return true;
     }
     int threads = static_cast<int>(GetPrivateProfileIntW(L"particles", L"threads", 0, ini));
-    g_threads = std::clamp(threads > 0 ? threads : 4, 1, kMaxSlices - 1);
+    g_threads = std::clamp(threads > 0 ? threads : auto_threads(4), 1, kMaxSlices - 1);
     g_min = std::max(16, static_cast<int>(GetPrivateProfileIntW(L"particles", L"min_emitters", 64, ini)));
     QueryPerformanceFrequency(&g_freq);
     g_resize = game_ptr<Resize_t>(kResize);

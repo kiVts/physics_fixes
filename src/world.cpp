@@ -6,6 +6,7 @@
 #include "mt_dispatch.h"
 
 #include <windows.h>
+#include <atomic>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -69,6 +70,12 @@ bool read_constraints(const uint8_t* world, int& n, const uint8_t* const*& data)
     }
 }
 
+// What a scene object's owner pointer leads to starts with its type; a character's is 2. Another owner is no character, and
+// what would be read below as one is somewhere else, often nowhere: a caught fault for each such ghost in every step. Goes by
+// the type once the running game has shown a character with it.
+constexpr int kCharTag = 2;
+std::atomic<int> g_char_tag{0}; // 0 not seen yet, 1 as thought, -1 a character with another type
+
 GhostOwner ghost_owner_raw(const uint8_t* ghost)
 {
     __try {
@@ -76,6 +83,8 @@ GhostOwner ghost_owner_raw(const uint8_t* ghost)
         if (!scene) return kGhostNotCharacter;
         const uint8_t* back = *reinterpret_cast<const uint8_t* const*>(scene + kSceneObjOwner);
         if (!back) return kGhostNotCharacter;
+        const int tag = *reinterpret_cast<const int*>(back);
+        if (tag != kCharTag && g_char_tag.load(std::memory_order_relaxed) == 1) return kGhostNotCharacter;
         const uint8_t* ch = back - kCharOwnerOffset;
         // the character must list this ghost as one of its own (scene object, or its Bullet ghost)
         bool mine = false;
@@ -84,6 +93,8 @@ GhostOwner ghost_owner_raw(const uint8_t* ghost)
             if (s == scene || (s && *reinterpret_cast<const uint8_t* const*>(s + kGhostSceneBt) == ghost)) mine = true;
         }
         if (!mine) return kGhostNotCharacter;
+        if (tag != kCharTag) g_char_tag.store(-1, std::memory_order_relaxed);
+        else if (int unseen = 0; g_char_tag.load(std::memory_order_relaxed) == 0) g_char_tag.compare_exchange_strong(unseen, 1);
         return *reinterpret_cast<const void* const*>(ch + kCharSeat) ? kGhostCharacterSeated : kGhostCharacterWalking;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return kGhostNotCharacter;
@@ -92,7 +103,6 @@ GhostOwner ghost_owner_raw(const uint8_t* ghost)
 
 } // namespace
 
-// Called by census.cpp at the start of every stepSimulation.
 void world_step_begin(const void* world_ptr)
 {
     g_step_id++;

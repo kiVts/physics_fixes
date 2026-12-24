@@ -46,6 +46,7 @@ struct Char {
     double pos[3];
 };
 std::vector<Char> g_chars;
+const void* g_scan_me_char = nullptr; // this PC's own character at the last scan (lod_characters)
 
 // stats
 std::atomic<uint64_t> g_pairs_skipped{0}, g_cleared{0};
@@ -188,6 +189,7 @@ void lod_step_begin(const void* world_ptr)
     double me[3];
     const void* me_char = nullptr;
     bool have_me = local_player_pos(me, &me_char);
+    g_scan_me_char = me_char;
     double players[kMaxPlayers][3];
     int np = 0, nremote = 0;
     for (const Char& c : g_chars)
@@ -309,6 +311,15 @@ void lod_seats(std::vector<const void*>& crew, std::vector<const void*>& players
     crew = g_crew_seats;
     players = g_player_seats;
     ReleaseSRWLockShared(&g_players_lock);
+}
+
+void lod_characters(std::vector<LodCharacter>& out)
+{
+    out.clear();
+    for (const Char& c : g_chars) {
+        int role = c.ch == g_scan_me_char ? 0 : !c.simulated ? 1 : c.seated ? 2 : 3;
+        out.push_back({c.ch, role, {c.pos[0], c.pos[1], c.pos[2]}});
+    }
 }
 
 void lod_parts(std::vector<const void*>& crew, std::vector<const void*>& players)

@@ -156,7 +156,6 @@ uint64_t timed(bool filtered, int id, void* self, const double* ray, Ring* ring,
     return __rdtsc() - t0;
 }
 
-// The 8 sites' calls land here (through the stub: veh = the caller's rbx, the AI's vehicle).
 uint64_t __fastcall site_detour(void* self, const double* ray, Ring* ring, uint32_t group, uint32_t mask, uintptr_t veh)
 {
     int id = read_id(veh);

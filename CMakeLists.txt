@@ -17,12 +17,20 @@ FetchContent_Declare(libdeflate GIT_REPOSITORY https://github.com/ebiggers/libde
 FetchContent_MakeAvailable(libdeflate)
 
 swml_add_mod(physics_fixes SOURCES
+  src/map_thread.cpp
   src/editbox_font.cpp
   src/mod_sounds.cpp
   src/fast_format.cpp
   src/mp_desync.cpp
   src/connector_log.cpp
+  src/lua_skip.cpp
   src/seat_pin.cpp
+  src/fall_guard.cpp
+  src/frozen_hold.cpp
+  src/far_body.cpp
+  src/rider_watch.cpp
+  src/connector_query.cpp
+  src/crew_pin.cpp
   src/network_hooks.cpp
   src/catchup_skip.cpp
   src/body_contain.cpp
@@ -31,6 +39,9 @@ swml_add_mod(physics_fixes SOURCES
   src/tri_empty.cpp
   src/sanity.cpp
   src/render_guard.cpp
+  src/mesh_cache.cpp
+  src/gl_binds.cpp
+  src/tile_walk.cpp
   src/bullet_heap.cpp
   src/narrowphase.cpp
   src/profiler.cpp
@@ -47,12 +58,45 @@ swml_add_mod(physics_fixes SOURCES
   src/vehicle_mt.cpp
   src/render_bodies.cpp
   src/render_mt.cpp
+  src/render_post.cpp
+  src/render_smaa.cpp
+  src/render_trace.cpp
+  src/render_msaa.cpp
+  src/render_camera_screens.cpp
+  src/render_aa_menu.cpp
+  src/window_mode.cpp
+  src/sound_fixes.cpp
   src/serialize.cpp
+  src/save_files.cpp
+  src/save_arriving.cpp
+  src/text_index.cpp
   src/update_loop_sleep.cpp
   src/lua_tick.cpp
   src/lua_gate.cpp
+  src/unseen_draw.cpp
+  src/fast_spawn.cpp
+  src/watch.cpp
+  src/vehicle_jobs.cpp
+  src/arrivals.cpp
+  src/sound_jobs.cpp
+  src/file_cache.cpp
+  src/component_filter.cpp
+  src/warmup.cpp
+  src/load_heap.cpp
+  src/link_pass.cpp
+  src/tree_free.cpp
+  src/voxel_lookup.cpp
+  src/split_links.cpp
+  src/link_overlap.cpp
+  src/link_overlap.cpp
+  src/state_lookup.cpp
   src/sound_profiler.cpp
   src/seabed_query.cpp
+  src/logic_batch.cpp
+  src/mesh_instancing.cpp
+  src/logic_view_cache.cpp
+  src/audio_refs.cpp
+  src/gone_vehicle.cpp
   src/overlay_cells.cpp
   src/code_range_list.cpp
   src/vehicle_damaged.cpp
@@ -61,6 +105,10 @@ swml_add_mod(physics_fixes SOURCES
   src/area_damage.cpp
   src/breach_flow.cpp
   src/script_events.cpp
+  src/breach_clear.cpp
+  src/formula_stacks.cpp
+  src/mesh_pairs.cpp
+  src/mesh_parts.cpp
   src/render_refs.cpp
   src/rain_ray.cpp
   src/phys_pool.cpp
@@ -69,6 +117,7 @@ swml_add_mod(physics_fixes SOURCES
   src/puppet_cull.cpp
   src/local_player.cpp
   src/lod.cpp
+  src/census_kinds.cpp
   src/far_physics.cpp
   src/cut_probes.cpp
   src/setup.cpp
@@ -89,9 +138,17 @@ swml_add_mod(physics_fixes SOURCES
   src/event_guard.cpp
   src/ai_rays.cpp
   src/fallen_trees.cpp
+  src/tree_hits.cpp
+  src/addon_stack.cpp
   src/server_event_ring.cpp
+  src/server_overlay.cpp
+  src/server_meshes.cpp
   src/explosion_body.cpp
   src/addon_api.cpp
+  src/icon_guard.cpp
+  src/render_event_guard.cpp
+  src/near_fires.cpp
+  src/save_addons.cpp
 )
 target_include_directories(physics_fixes PRIVATE src)
 target_link_libraries(physics_fixes PRIVATE libdeflate_static)

@@ -8,7 +8,8 @@
 #include <iterator>
 
 namespace lua_gate {
-// one contract per audited build (lua_gate_contract_<build>.h); nullptr for any other build
+// the contract audited on that build (lua_gate_contract_<build>.h), nullptr if none: tests and the log; the mod picks a
+// contract by content (select below)
 inline const Contract* contract_for(uint32_t build)
 {
     for (const Contract* c : kContracts)
@@ -50,13 +51,22 @@ inline uintptr_t find_unique(uintptr_t beg, uintptr_t end, const uint8_t* pat, s
     return found;
 }
 
-// .text of the build, mapped: checks the contract's anchors, every unit and the patch site.
+// The image (mapped at `image`, `image_size` bytes; .text [text_beg, text_end)) against one contract: its anchors at
+// their audited places and found exactly once, every unit, every data and pointer pin, and the patch site.
 // nullptr = verified (anchors[] / units[] filled; arrays of kMaxAnchors / kMaxUnits), else the reason.
-inline const char* locate(uintptr_t text_beg, uintptr_t text_end, const Contract* c, uintptr_t* anchors, uintptr_t* units)
+inline const char* locate(uintptr_t image, size_t image_size, uintptr_t text_beg, uintptr_t text_end, const Contract* c,
+                          uintptr_t* anchors, uintptr_t* units)
 {
     if (!c) return "not an audited build";
-    for (size_t i = 0; i < c->num_anchors; ++i)
-        if (!(anchors[i] = find_unique(text_beg, text_end, c->anchors[i].bytes, c->anchors[i].len))) return "an anchor isn't found exactly once";
+    if (text_beg < image || text_end < text_beg || text_end - image > image_size) return "the code section isn't inside the image";
+    for (size_t i = 0; i < c->num_anchors; ++i) {
+        const Anchor& a = c->anchors[i];
+        const uintptr_t at = image + a.rva;
+        if (at < text_beg || at > text_end || a.len > text_end - at || memcmp(reinterpret_cast<const void*>(at), a.bytes, a.len))
+            return "an anchor isn't at its audited place";
+        if (find_unique(text_beg, text_end, a.bytes, a.len) != at) return "an anchor isn't found exactly once";
+        anchors[i] = at;
+    }
     for (size_t i = 0; i < c->num_units; ++i) {
         const Unit& u = c->units[i];
         if (u.anchor >= c->num_anchors) return "a code unit names a missing anchor";
@@ -64,6 +74,18 @@ inline const char* locate(uintptr_t text_beg, uintptr_t text_end, const Contract
         if (at < text_beg || at + u.size > text_end || fnv(reinterpret_cast<const uint8_t*>(at), u.size) != u.hash)
             return "an audited code unit differs";
         units[i] = at;
+    }
+    for (size_t i = 0; i < c->num_data_pins; ++i) {
+        const DataPin& d = c->data_pins[i];
+        if (d.rva > image_size || d.size > image_size - d.rva || fnv(reinterpret_cast<const uint8_t*>(image + d.rva), d.size) != d.hash)
+            return "read-only data the audit compared differs";
+    }
+    for (size_t i = 0; i < c->num_pointer_pins; ++i) {
+        const PointerPin& p = c->pointer_pins[i];
+        uint64_t v;
+        if (p.rva > image_size || sizeof v > image_size - p.rva) return "a pointer the audit compared is outside the image";
+        memcpy(&v, reinterpret_cast<const void*>(image + p.rva), sizeof v);
+        if (v - image != p.target) return "a pointer the audit compared differs";
     }
     for (uint16_t k : {c->precall_unit, c->timeout_hook_unit, c->alloc_unit, c->caller_unit, c->http_tail_unit})
         if (k >= c->num_units) return "a named unit is out of range";
@@ -75,16 +97,39 @@ inline const char* locate(uintptr_t text_beg, uintptr_t text_end, const Contract
     return nullptr;
 }
 
-// The running build's contract (*out, nullptr if none) and its check.
-inline const char* locate(uintptr_t text_beg, uintptr_t text_end, uint32_t build, const Contract** out, uintptr_t* anchors, uintptr_t* units)
+// The first audited contract that holds on this image (*out; nullptr and the reason when none does), whatever the
+// game's build number says: an update that leaves the audited code and data alone keeps unlocked Lua, one that changes
+// any of it keeps the lock. The reason given is the one of the contract that got furthest.
+inline const char* select(uintptr_t image, size_t image_size, uintptr_t text_beg, uintptr_t text_end, uint32_t running,
+                          const Contract** out, uintptr_t* anchors, uintptr_t* units)
 {
-    *out = contract_for(build);
-    return locate(text_beg, text_end, *out, anchors, units);
+    auto stage = [](const char* why) {
+        static const char* const order[] = {"an anchor isn't at its audited place", "an anchor isn't found exactly once",
+                                            "an audited code unit differs", "read-only data the audit compared differs",
+                                            "a pointer the audit compared differs"};
+        for (size_t i = 0; i < std::size(order); ++i)
+            if (!strcmp(why, order[i])) return int(i);
+        return int(std::size(order));
+    };
+    *out = nullptr;
+    const char* best = "no audited contract";
+    int best_stage = -1;
+    // the contract audited on the running build first, then the others
+    if (const Contract* own = contract_for(running); own && !locate(image, image_size, text_beg, text_end, own, anchors, units)) {
+        *out = own;
+        return nullptr;
+    }
+    for (const Contract* c : kContracts) {
+        const char* why = locate(image, image_size, text_beg, text_end, c, anchors, units);
+        if (!why) {
+            *out = c;
+            return nullptr;
+        }
+        if (stage(why) > best_stage) best = why, best_stage = stage(why);
+    }
+    return best;
 }
 
-// The final detour behind a hook jump at p (no fault handling: callers guard), or 0. MinHook writes `jmp rel32` at
-// the target (or, hot-patched, `jmp short -7` to a jmp rel32 in the 5 bytes above) into its x64 relay `jmp [rip+0];
-// dq detour`; the SWML core's detour there is its chain stub `jmp [rip+2]; int3; int3; dq newest`.
 inline uintptr_t follow_hook(const uint8_t* p)
 {
     uintptr_t j;
@@ -127,24 +172,23 @@ inline size_t first_unexplained(const uint8_t* now, const uint8_t* was, size_t n
 inline std::array<uint8_t, 47> stub_code(uintptr_t active, uintptr_t check)
 {
     std::array<uint8_t, 47> c = {
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, active
-        0x83, 0x38, 0x00,                   // cmp dword ptr [rax], 0
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x83, 0x38, 0x00,
         0x74, 0x1A,                         // je fast (15 + 26 = 41)
-        0x48, 0x83, 0xEC, 0x28,             // sub rsp, 0x28
-        0x48, 0x8B, 0xCB,                   // mov rcx, rbx
+        0x48, 0x83, 0xEC, 0x28,
+        0x48, 0x8B, 0xCB,
         0x4C, 0x89, 0xF2,
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, check
-        0xFF, 0xD0,                         // call rax
-        0x48, 0x83, 0xC4, 0x28,             // add rsp, 0x28
-        0x48, 0x8B, 0xCB,                   // fast: mov rcx, rbx
-        0x41, 0xFF, 0xE6,                   // jmp r14
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFF, 0xD0,
+        0x48, 0x83, 0xC4, 0x28,
+        0x48, 0x8B, 0xCB,
+        0x41, 0xFF, 0xE6,
     };
     memcpy(c.data() + 2, &active, 8);
     memcpy(c.data() + 27, &check, 8);
     return c;
 }
 
-// call qword ptr [rip + disp] at the site; the slot holds the stub's address
 inline std::array<uint8_t, 6> site_code(int32_t disp_to_slot)
 {
     std::array<uint8_t, 6> c = {0xFF, 0x15};

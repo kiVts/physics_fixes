@@ -1,7 +1,11 @@
 #pragma once
-// Exact-build contract of the onTick name borrow ([vehicle_logic] lua_borrow_tick_name). One row per audited game
-// build: the caller's 42-byte window, the "onTick" literal and the hashed code the patch depends on. New builds' rows
-// are only added for masked-identical code; any other build keeps the original allocation.
+// Contract of the onTick name borrow ([vehicle_logic] lua_borrow_tick_name). One row per audited game build: the
+// caller's 42-byte window, the "onTick" literal and the hashed code the patch depends on. A row is used on any build
+// where it holds (the literal and every hashed function the same bytes at the same place), whatever the build number
+// says, so an update that leaves this code alone keeps the borrow; one that changes any of it keeps the original
+// allocation. On another build than its own, a row also needs everything its functions reach unchanged
+// (gate_closures.h). New rows are only added for masked-identical code.
+#include "gate_closures.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +68,22 @@ inline constexpr Build builds[] = {
         {0xbba90, 54, 0xcb676831ae056fabull},
         {0xbb900, 388, 0xb9c55b0f4f4acda8ull},
         {0x244280, 696, 0xbfd6c515133a8199ull}}},
+    {0x6b1d3ac3, 0x3ed940, 0xfe, 0xc399c4, {
+        {0x3ed940, 481, 0xe51422ff50b85fa4ull},
+        {0x184cc0, 128, 0xba58de90994fbf4dull},
+        {0x9e630, 153, 0xd33c228245fc39e7ull},
+        {0xbbb50, 197, 0xee356b8f996f7eeeull},
+        {0xbba90, 54, 0xcb676831ae056fabull},
+        {0xbb900, 388, 0x30a5631b65504ef9ull},
+        {0x244cc0, 696, 0xe4d350db90875970ull}}},
+    {0x6b21ad68, 0x3ef390, 0xfe, 0xc3bd84, {
+        {0x3ef390, 481, 0xda772d68a58b1b9cull},
+        {0x184cc0, 128, 0xa3cb850cd4571867ull},
+        {0x9e630, 153, 0xd33c228245fc39e7ull},
+        {0xbbb50, 197, 0xee356b8f996f7eeeull},
+        {0xbba90, 54, 0xcb676831ae056fabull},
+        {0xbb900, 388, 0x23aa9e215d8196d0ull},
+        {0x2466a0, 696, 0x765e630dd78fdce3ull}}},
     // new build rows go above this line
 };
 inline uint64_t hash(const uint8_t* bytes, size_t size) {
@@ -71,23 +91,28 @@ inline uint64_t hash(const uint8_t* bytes, size_t size) {
     for (size_t i = 0; i < size; ++i) value = (value ^ bytes[i]) * 1099511628211ull;
     return value;
 }
-inline const Build* build_for(uint32_t timestamp) {
-    for (const Build& b : builds)
-        if (b.build == timestamp) return &b;
-    return nullptr;
-}
-// the running build's row if its literal and every binding hash match, else nullptr
-inline const Build* verified(const uint8_t* image, size_t image_size, uint32_t timestamp) {
-    const Build* b = build_for(timestamp);
-    if (!image || !b || b->literal_rva > image_size || 7 > image_size - b->literal_rva ||
-        std::memcmp(image + b->literal_rva, "onTick", 7)) return nullptr;
-    if (b->callback_rva + b->window_offset + window_size > b->bindings[0].rva + b->bindings[0].size ||
-        b->bindings[0].rva != b->callback_rva) return nullptr; // the window lies inside the hashed caller
-    for (const auto& binding : b->bindings) {
+// the row's literal and every binding hash hold on this image (and the window lies inside the hashed caller)
+inline bool row_holds(const Build& b, const uint8_t* image, size_t image_size) {
+    if (!image || b.literal_rva > image_size || 7 > image_size - b.literal_rva ||
+        std::memcmp(image + b.literal_rva, "onTick", 7)) return false;
+    if (b.callback_rva + b.window_offset + window_size > b.bindings[0].rva + b.bindings[0].size ||
+        b.bindings[0].rva != b.callback_rva) return false;
+    for (const auto& binding : b.bindings) {
         if (binding.rva > image_size || binding.size > image_size - binding.rva ||
-            hash(image + binding.rva, binding.size) != binding.hash) return nullptr;
+            hash(image + binding.rva, binding.size) != binding.hash) return false;
     }
-    return b;
+    return true;
+}
+// the first audited row that holds on this image (running: the game's build number; a row of another build also needs
+// its closure), else nullptr (reads the image: callers guard faults)
+inline const Build* verified(const uint8_t* image, size_t image_size, uint32_t running) {
+    for (const Build& b : builds) // the build's own row first
+        if (b.build == running && row_holds(b, image, image_size)) return &b;
+    for (const Build& b : builds)
+        if (row_holds(b, image, image_size) &&
+            (b.build == running || gate_closure::first_changed("lua_tick", b.build, image, image_size) == 0))
+            return &b;
+    return nullptr;
 }
 inline std::array<uint8_t, window_size> replacement(const Build& b) {
     std::array<uint8_t, window_size> bytes;

@@ -44,6 +44,7 @@ bool audited(uintptr_t a);          // a lies inside a verified code unit
 size_t unit_count();                // code units verify() hashed
 bool allowed(uintptr_t f);          // audited C function (sorted lookup)
 const char* name_of(uintptr_t f);   // log name, or nullptr
+uintptr_t named(const char* name);  // the function with that log name, or 0
 uintptr_t timeout_hook();           // the script time limit hook
 uintptr_t alloc_fn();               // the Lua allocator
 uintptr_t caller();

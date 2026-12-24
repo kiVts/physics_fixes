@@ -1,5 +1,6 @@
 
 #include "bullet_rtti.h" // text_range / function_of / rel32_target
+#include "census_kinds.h"
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -35,9 +36,35 @@ std::vector<GhostCall> g_ghosts;
 std::atomic<int> g_ghost_next{0};
 uint64_t g_ghost_batches = 0, g_ghost_calls = 0, g_ghost_cyc = 0;
 
+constexpr size_t kSceneGhostBt = 0x148;
+struct GhostKind {
+    uint64_t calls, skipped, cyc;
+};
+GhostKind g_gk[16][census_kinds::kKindN] = {};
+bool g_ghost_census = false;
+census_kinds::Kind ghost_kind(const void* scene_ghost)
+{
+    __try {
+        return census_kind_of(*reinterpret_cast<void* const*>(static_cast<const uint8_t*>(scene_ghost) + kSceneGhostBt));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return census_kinds::kUnknown;
+    }
+}
+
 bool __fastcall ghost_detour(void* ghost, void* world)
 {
+    if (crew_pin_skip_ghost(*reinterpret_cast<void* const*>(static_cast<const uint8_t*>(ghost) + kSceneGhostBt))) {
+        // a pinned crew member's hitbox (crew_pin.cpp): out of the broadphase, no pairs; empty its ring as for puppets
+        *reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(ghost) + 0x164) = 0;
+        return true;
+    }
+    if (census_pin_skip(*reinterpret_cast<void* const*>(static_cast<const uint8_t*>(ghost) + kSceneGhostBt))) {
+        *reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(ghost) + 0x164) = 0;
+        if (g_ghost_census) g_gk[0][census_kinds::kHitboxCrewP].skipped++;
+        return true;
+    }
     if (puppet_skip_ghost(ghost)) {
+        if (g_ghost_census) g_gk[0][ghost_kind(ghost)].skipped++;
         *reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(ghost) + 0x164) = 0;
         return true;
     }
@@ -46,13 +73,23 @@ bool __fastcall ghost_detour(void* ghost, void* world)
     return true; // the caller ignores it
 }
 
-void ghost_job(int, void*)
+void ghost_job(int slot, void*)
 {
     int n = static_cast<int>(g_ghosts.size());
     for (;;) {
         int i = g_ghost_next.fetch_add(4, std::memory_order_relaxed);
         if (i >= n) return;
-        for (int k = i; k < i + 4 && k < n; k++) o_ghost(g_ghosts[k].ghost, g_ghosts[k].world);
+        for (int k = i; k < i + 4 && k < n; k++) {
+            if (g_ghost_census && slot >= 0 && slot < 16) {
+                uint64_t t0 = __rdtsc();
+                o_ghost(g_ghosts[k].ghost, g_ghosts[k].world);
+                GhostKind& gk = g_gk[slot][ghost_kind(g_ghosts[k].ghost)];
+                gk.calls++;
+                gk.cyc += __rdtsc() - t0;
+                continue;
+            }
+            o_ghost(g_ghosts[k].ghost, g_ghosts[k].world);
+        }
     }
 }
 uintptr_t g_ret = 0;
@@ -93,6 +130,25 @@ void maybe_log()
         }
         swlog("ghost contacts 5s: %.0f ghosts per tick on the physics pool, %.3f ms per tick", double(g_ghost_calls) / g_ghost_batches,
               g_ghost_cyc / cyc_per_ms / g_ghost_batches);
+        if (g_ghost_census) {
+            double b = double(g_ghost_batches);
+            GhostKind sum[census_kinds::kKindN] = {};
+            uint64_t all = 0, crew_p = 0;
+            for (auto& slot : g_gk)
+                for (int k = 0; k < census_kinds::kKindN; k++)
+                    sum[k].calls += slot[k].calls, sum[k].skipped += slot[k].skipped, sum[k].cyc += slot[k].cyc;
+            for (int k = 0; k < census_kinds::kKindN; k++) all += sum[k].cyc;
+            crew_p = sum[census_kinds::kCrewP].cyc;
+            char buf[1024];
+            int len = 0;
+            for (int k = 0; k < census_kinds::kKindN && len < 900; k++)
+                if (sum[k].calls || sum[k].skipped)
+                    len += snprintf(buf + len, sizeof buf - len, "%s%s %.0f (%.0f skipped) %.3f thread-ms", len ? "; " : "",
+                                    census_kinds::kind_name(k), sum[k].calls / b, sum[k].skipped / b, sum[k].cyc / cyc_per_ms / b);
+            swlog("ghost census 5s: per tick by owner: %s; pinned crew (crew P) %.3f thread-ms of %.3f", len ? buf : "none",
+                  crew_p / cyc_per_ms / b, all / cyc_per_ms / b);
+            memset(g_gk, 0, sizeof g_gk);
+        }
     }
     g_ghost_batches = g_ghost_calls = g_ghost_cyc = 0;
     g_last_log = now;
@@ -165,6 +221,7 @@ void __fastcall zone12_detour(void* scene, void* a2, void* a3, void* a4)
         g_used = 0;
     }
     if (!g_par_ghosts) return o_zone12(scene, a2, a3, a4);
+    g_ghost_census = lab_census();
     g_ghosts.clear();
     g_deferring = true;
     o_zone12(scene, a2, a3, a4);
@@ -215,6 +272,8 @@ bool install()
 {
     const wchar_t* ini = settings_ini();
     bool puppet_ghosts = GetPrivateProfileIntW(L"puppets", L"cull", 1, ini) && GetPrivateProfileIntW(L"puppets", L"cull_ghosts", 1, ini);
+    // pinned crew's hitboxes are skipped in the same hook (crew_pin.cpp)
+    if (!dedicated_server() && GetPrivateProfileIntW(L"client", L"pin_crew", 0, ini)) puppet_ghosts = true;
     uintptr_t zone12 = 0, ghost = 0;
     if (dedicated_server()) {
         zone12 = game_live_server_native(0x6afb8253, 0x1400f44d0);

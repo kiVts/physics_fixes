@@ -23,7 +23,6 @@ struct Layout {
     uintptr_t drain=0;
     bool double_tick=false;
 };
-// The 8 / 9 bytes at the submit's return: "cmp byte [sim + 0xa68], 0" through r15 (original) or r12 (1.15.28).
 inline bool async_mode(const uint8_t* code,size_t size) {
     const uint8_t expected[]={0x41,0x80,0xbf,0x68,0x0a,0,0,0};
     const uint8_t expected_r12[]={0x41,0x80,0xbc,0x24,0x68,0x0a,0,0,0};
@@ -91,9 +90,6 @@ inline bool drain_ok(const uint8_t* code,size_t size) {
     return a==1 && b==1 && c==1 && at_c>0x30;
 }
 
-// 1.15.28's code right after the submit's return: the async test, then (async off) the wait on the task, which names the
-// in-flight flag and the task again: "cmp byte [r12 + 0xa68], 0; jne; mov rbx, [r12]; cmp byte [rbx + IN_FLIGHT], 0;
-// je; lea rcx, [rbx + TASK]" (31 bytes). A cross-check of decode_r12's two offsets nothing else in the block ties down.
 inline bool post_block_ok(const uint8_t* after,size_t size,const Layout& l) {
     static const uint8_t a[]={0x41,0x80,0xbc,0x24,0x68,0x0a,0,0,0,0x75}, b[]={0x49,0x8b,0x1c,0x24,0x80,0xbb}, c[]={0x48,0x8d,0x8b};
     return size>=31 && !std::memcmp(after,a,sizeof a) && !std::memcmp(after+11,b,sizeof b) && u32(after+17)==l.in_flight &&
@@ -114,7 +110,6 @@ inline bool decode_r12(const uint8_t* code,size_t size,uintptr_t base,uintptr_t 
     if(l.scene<0x100 || l.scene>0x100000 || (l.scene&7))return false;
     l.drain=target(0x2b);
     l.double_tick=true;
-    // the rate pick, as the original's through r12 / rdi
     if(!field(code,size,{0xf3,0x0f,0x10,0x87},0x90) ||
        !field(code,size,{0x41,0x83,0x84,0x24},0xca4) ||
        !field(code,size,{0x41,0x8b,0x9c,0x24},0xc98) ||

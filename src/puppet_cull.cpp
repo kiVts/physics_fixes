@@ -60,14 +60,26 @@ DWORD g_last_log = 0;
 
 template <typename T> T rd(const void* p, size_t off) { return *reinterpret_cast<const T*>(static_cast<const uint8_t*>(p) + off); }
 
+// What an owner pointer leads to starts with the owner's type; a character's is 2 (world.cpp's ghost_owner). Reading another
+// owner as a character often reads nowhere: a caught fault for each such object in every step, 0.45 ms of the physics thread
+// per tick on a slow client. Goes by the type once this session has shown a character with it. Physics thread.
+constexpr int kCharTag = 2;
+int g_char_tag = 0; // 0 not seen yet, 1 as thought, -1 a character with another type
+
 const uint8_t* owner_of(const uint8_t* bt, const uint8_t* scene, bool ghost)
 {
     const uint8_t* back = rd<const uint8_t*>(scene, kSceneOwner);
     if (!back) return nullptr;
+    const int tag = rd<int>(back, 0);
+    if (tag != kCharTag && g_char_tag == 1) return nullptr;
     const uint8_t* ch = back - kCharOwnerOffset;
     for (size_t slot : ghost ? kGhostSlots : kBodySlots) {
         const uint8_t* s = rd<const uint8_t*>(ch, slot);
-        if (s && (s == scene || (ghost && rd<const uint8_t*>(s, kSceneGhost) == bt))) return ch;
+        if (s && (s == scene || (ghost && rd<const uint8_t*>(s, kSceneGhost) == bt))) {
+            if (tag != kCharTag) g_char_tag = -1;
+            else if (!g_char_tag) g_char_tag = 1;
+            return ch;
+        }
     }
     return nullptr;
 }

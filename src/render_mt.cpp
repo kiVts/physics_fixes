@@ -1,14 +1,19 @@
 
+#include "small_pool.h"
+#include "big_pool_core.h"
+#include "cpus.h"
 #include "microopt_ab.h"
 
 #include "game.h"
 #include "join_wait.h"
 #include "render_mt_spin.h"
 #include "render_code.h"
+#include "stub_frame.h"
 #include "hooks.h"
 #include "log.h"
 #include "mt_settings.h"
 #include "sdk.h"
+#include "world.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -27,6 +32,9 @@
 #include <vector>
 
 bool rp_install_mesh_refs();
+bool lab_draw_skip(uintptr_t body_ring);
+void unseen_prep_begin(uintptr_t list);  // unseen_draw.cpp: [render] unseen_far (this tick's view, before any participant)
+void unseen_prep_end(uintptr_t list);    // unseen_draw.cpp: the merged list's spot lights, for the next tick
 bool scratch_free_hook(uintptr_t* detour, uintptr_t* next); // render_scratch.cpp: its _aligned_free hook, if made
 
 namespace {
@@ -38,7 +46,7 @@ constexpr uint8_t kExitBytes[7] = {0x49, 0x8D, 0x8F, 0x78, 0x07, 0x00, 0x00};
 constexpr uintptr_t kConstXmm10 = 0x140baf8f0, kConstXmm11 = 0x140bb0984;
 constexpr uintptr_t kAlignedMalloc = 0x1409b2d6c, kAlignedRealloc = 0x1409b2dec;
 constexpr uintptr_t kRenderPrep = 0x1406bb400, kGroupCheck = 0x140546af0, kGameFree = 0x1409b2d50, kEventResize = 0x1408de0b0;
-constexpr size_t kRbpFromRsp = 0x120;                            // lea rbp,[rsp-0x8838] before sub rsp,0x8958
+constexpr size_t kRbpFromRsp = 0x120;
 size_t g_frame_size = 0x8958 + 0x40 + 8 + 15 * 8;
 constexpr size_t kListBytes = 0x988;
 constexpr size_t kEventSlot = 0x38;
@@ -72,7 +80,7 @@ static_assert(sizeof(Ring) == 0x18, "ring header");
 // --- registers / participants ---------------------------------------------------------------------------------
 struct Ctx {
     uint64_t gpr[16];
-    uint64_t xmm[32]; // xmm0..15, 16 bytes each
+    uint64_t xmm[32];
 };
 static_assert(offsetof(Ctx, xmm) == 0x80, "ctx layout");
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
@@ -83,6 +91,15 @@ struct Seg {
     uint64_t t0, cycles;  // time spent drawing it (next tick's assignment)
     uint32_t start[kNQ + 1], end[kNQ + 1];
 };
+int rd_entry_type(uintptr_t entry)
+{
+    __try {
+        return *reinterpret_cast<const int*>(entry + 0x10);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
 struct Participant {
     uintptr_t host_rsp; // +0  (machine code)
     Ctx* clone;         // +8  (machine code)
@@ -119,6 +136,8 @@ enum Mode { kOff, kSingle, kParallel };
 Mode g_mode = kOff;
 std::atomic<bool> g_disabled{false};
 int g_threads = 1; // participants, the update thread included
+uint64_t g_direct_ab_ms = 0;
+bool direct_phase() { return g_direct_ab_ms && g_threads == 1 && (GetTickCount64() / g_direct_ab_ms) % 2 == 0; }
 
 thread_local Participant* tl_p = nullptr;
 std::vector<Participant*> g_parts;
@@ -159,6 +178,32 @@ bool g_upd_pool = false;
 thread_local bool tl_upd = false; // set on the update thread by the loop callback once the free hook is live
 std::atomic<uint64_t> g_upd_allocs{0}, g_upd_fallback{0};
 
+constexpr size_t kBigMin = big_pool::kMin, kBigHdr = big_pool::kHdr;
+constexpr int kBigClasses = big_pool::kClasses;
+int g_big_mode = 0;
+uint64_t g_big_period_ms = 60000;
+thread_local bool tl_big = false; // the update thread, once the free hook is live
+big_pool::Pool g_bigp;            // reused blocks of 1000 KB and up come back zeroed, as the heap's fresh pages did
+std::atomic<uint64_t> g_big_seen{0}, g_big_bytes{0};
+std::atomic<uint64_t> g_big_hist[kBigClasses + 1];
+char g_big_marker_byte;
+const HANDLE kBigMarker = reinterpret_cast<HANDLE>(&g_big_marker_byte);
+int big_class(size_t size) { return big_pool::size_class(size); }
+bool big_phase()
+{
+    return g_big_mode == 1 || (g_big_mode == 2 && (GetTickCount64() / g_big_period_ms) % 2 == 0);
+}
+void* big_alloc(size_t size, size_t align)
+{
+    void* raw = g_bigp.take(size, align);
+    if (!raw) return nullptr;
+    const uintptr_t user = reinterpret_cast<uintptr_t>(raw) + kBigHdr;
+    ArenaHdr* hd = reinterpret_cast<ArenaHdr*>(user - sizeof(ArenaHdr));
+    hd->raw = raw, hd->heap = kBigMarker, hd->size = size, hd->tag = kArenaTag ^ user;
+    return reinterpret_cast<void*>(user);
+}
+void big_free(void* raw, size_t size) { g_bigp.give(raw, size); }
+
 void* arena_alloc(HANDLE h, size_t size, size_t align)
 {
     if (align < 16) align = 16;
@@ -183,109 +228,20 @@ ArenaHdr* arena_hdr(const void* p)
     return nullptr;
 }
 
-constexpr size_t kSlabSize = 64 * 1024; // = VirtualAlloc's granularity, so a block's slab is its address & ~0xffff
-constexpr uint32_t kSlabHdr = 64;
-constexpr uint32_t kClassSize[] = {48,  64,  80,  96,  112, 128,  160,  192,  224,  256,  320,  384,
-                                   448, 512, 640, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096};
-constexpr int kClasses = sizeof(kClassSize) / sizeof(kClassSize[0]);
-constexpr int kPools = 16; // threads beyond that share (still correct: every pool has its lock)
-struct Pool;
-struct Slab {
-    Slab *next, *prev; // the class's partial list
-    void* free;        // freed blocks
-    Pool* pool;
-    uint32_t cls, live, used, cap; // used: blocks handed out from the never-used end
-    bool listed;
-};
-static_assert(sizeof(Slab) <= kSlabHdr, "slab header");
-struct Pool {
-    SRWLOCK lock = SRWLOCK_INIT;
-    Slab* partial[kClasses] = {};
-    uint32_t slabs = 0;
-    uint64_t blocks = 0;
-};
-Pool g_pools[kPools];
-std::atomic<int> g_next_pool{0};
-thread_local Pool* tl_pool = nullptr;
-const HANDLE kPoolMarker = reinterpret_cast<HANDLE>(&g_pools);
-
-void slab_unlink(Slab* s)
-{
-    if (s->prev) s->prev->next = s->next;
-    else s->pool->partial[s->cls] = s->next;
-    if (s->next) s->next->prev = s->prev;
-    s->next = s->prev = nullptr;
-    s->listed = false;
-}
-
-void slab_link(Slab* s)
-{
-    Slab*& head = s->pool->partial[s->cls];
-    s->prev = nullptr;
-    s->next = head;
-    if (head) head->prev = s;
-    head = s;
-    s->listed = true;
-}
+bool g_block_cache = true; // [serialize] block_cache
+char g_pool_marker_byte;
+const HANDLE kPoolMarker = reinterpret_cast<HANDLE>(&g_pool_marker_byte);
+bool block_cache_here() { return g_block_cache && tl_heap && tl_heap == g_ser_heap; } // between enter and leave
 
 void* pool_alloc(size_t size, size_t align)
 {
     if (align > 16) return nullptr;
-    size_t need = size + sizeof(ArenaHdr);
-    int c = 0;
-    while (c < kClasses && kClassSize[c] < need) c++;
-    if (c == kClasses) return nullptr;
-    Pool* pl = tl_pool;
-    if (!pl) pl = tl_pool = &g_pools[g_next_pool.fetch_add(1) % kPools];
-    AcquireSRWLockExclusive(&pl->lock);
-    Slab* s = pl->partial[c];
-    if (!s) {
-        s = static_cast<Slab*>(VirtualAlloc(nullptr, kSlabSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        if (!s) {
-            ReleaseSRWLockExclusive(&pl->lock);
-            return nullptr;
-        }
-        s->free = nullptr;
-        s->pool = pl;
-        s->cls = c, s->live = 0, s->used = 0, s->cap = (kSlabSize - kSlabHdr) / kClassSize[c];
-        slab_link(s);
-        pl->slabs++;
-    }
-    uint8_t* block;
-    if (s->free) {
-        block = static_cast<uint8_t*>(s->free);
-        s->free = *reinterpret_cast<void**>(block);
-    } else {
-        block = reinterpret_cast<uint8_t*>(s) + kSlabHdr + static_cast<size_t>(s->used++) * kClassSize[c];
-    }
-    s->live++;
-    pl->blocks++;
-    if (!s->free && s->used == s->cap) slab_unlink(s); // full
-    ReleaseSRWLockExclusive(&pl->lock);
+    auto* block = static_cast<uint8_t*>(small_pool::take(size + sizeof(ArenaHdr), block_cache_here()));
+    if (!block) return nullptr;
     uintptr_t user = reinterpret_cast<uintptr_t>(block) + sizeof(ArenaHdr);
     ArenaHdr* hd = reinterpret_cast<ArenaHdr*>(block);
     hd->raw = block, hd->heap = kPoolMarker, hd->size = size, hd->tag = kArenaTag ^ user;
     return reinterpret_cast<void*>(user);
-}
-
-void pool_free(void* block)
-{
-    Slab* s = reinterpret_cast<Slab*>(reinterpret_cast<uintptr_t>(block) & ~(kSlabSize - 1));
-    Pool* pl = s->pool; // set once when the slab was made; the slab stays until its pool frees it under this lock
-    void* release = nullptr;
-    AcquireSRWLockExclusive(&pl->lock);
-    *static_cast<void**>(block) = s->free;
-    s->free = block;
-    s->live--;
-    pl->blocks--;
-    if (!s->listed) slab_link(s); // was full
-    if (s->live == 0 && (s->next || s->prev)) { // empty, and not the class's last partial slab
-        slab_unlink(s);
-        pl->slabs--;
-        release = s;
-    }
-    ReleaseSRWLockExclusive(&pl->lock);
-    if (release) VirtualFree(release, 0, MEM_RELEASE);
 }
 
 void arena_release(ArenaHdr* hd)
@@ -293,12 +249,23 @@ void arena_release(ArenaHdr* hd)
     HANDLE h = hd->heap;
     void* raw = hd->raw;
     hd->tag = 0;
-    if (h == kPoolMarker) pool_free(raw);
+    if (h == kPoolMarker) small_pool::give(raw, block_cache_here());
+    else if (h == kBigMarker) big_free(raw, hd->size);
     else HeapFree(h, 0, raw);
 }
 
 void* __cdecl amalloc_detour(size_t size, size_t align)
 {
+    if (tl_big && size >= kBigMin) {
+        if (g_big_mode == 3) {
+            const int c = big_class(size);
+            g_big_hist[c < 0 ? kBigClasses : c].fetch_add(1, std::memory_order_relaxed);
+            g_big_seen.fetch_add(1, std::memory_order_relaxed);
+            g_big_bytes.fetch_add(size, std::memory_order_relaxed);
+        } else if (big_phase()) {
+            if (void* p = big_alloc(size, align)) return p;
+        }
+    }
     if (HANDLE h = tl_heap) {
         if (h == g_ser_heap)
             if (void* p = pool_alloc(size, align)) return p;
@@ -375,18 +342,15 @@ void* rp_serialize_heap_enter()
     if (g_ser_heap && free_hook_live()) tl_heap = g_ser_heap;
     return prev;
 }
-void rp_serialize_heap_leave(void* prev) { tl_heap = static_cast<HANDLE>(prev); }
+void rp_serialize_heap_leave(void* prev)
+{
+    if (!prev && tl_heap) small_pool::flush();
+    tl_heap = static_cast<HANDLE>(prev);
+}
 bool rp_serialize_heap_ready() { return g_ser_heap && free_hook_live(); }
 void rp_serialize_pool_stats(uint32_t* slabs, uint64_t* blocks)
 {
-    *slabs = 0;
-    *blocks = 0;
-    for (Pool& pl : g_pools) {
-        AcquireSRWLockShared(&pl.lock);
-        *slabs += pl.slabs;
-        *blocks += pl.blocks;
-        ReleaseSRWLockShared(&pl.lock);
-    }
+    small_pool::stats(*slabs, *blocks);
 }
 
 namespace {
@@ -414,6 +378,7 @@ bool __fastcall group_detour(uintptr_t entry)
     if (!p) return r;
     uint32_t g = p->group_counter++;
     if (!r) return false;
+    if (lab_draw_skip(*reinterpret_cast<const uintptr_t*>(entry + 8))) return false; // counted like a refused vehicle
     bool mine;
     auto own = g_owner.find(entry);
     if (p->second_pass) {
@@ -648,9 +613,19 @@ struct Stats {
 } g_st;
 ULONGLONG g_window = 0;
 uint64_t g_window_tsc = 0;
+void census_log(double cyc_ms); // below
 
 void maybe_log()
 {
+    if (g_direct_ab_ms) {
+        static uint64_t last = 0;
+        const uint64_t now = GetTickCount64();
+        if (now - last >= 5000) {
+            last = now;
+            swlog("prep direct 5s: A/B, phase %s (ON = the game's own render prep loop with one participant)",
+                  direct_phase() ? "ON" : "off");
+        }
+    }
     ULONGLONG now = GetTickCount64();
     if (!g_window) {
         g_window = now;
@@ -673,6 +648,7 @@ void maybe_log()
         swlog("  late workers: %.0f run(s) of %.0f had workers that hadn't started 1 ms after go (no free core); %.0f skipped, "
               "their vehicles drawn by the update thread instead of waited for",
               double(g_st.skipped_runs), double(n), double(g_st.skipped));
+    census_log(cyc_ms);
     if (g_mode == kParallel)
         swlog("  heaps: %s, %.0f allocations/run from the threads' own heaps", g_heaps_wanted ? (free_hook_live() ? "own heap per thread" : "WAITING for the _aligned_free hook") : "off (prep_heaps=0)",
               double(g_arena_allocs.exchange(0)) / n);
@@ -681,12 +657,177 @@ void maybe_log()
     g_window_tsc = __rdtsc();
 }
 
+struct CenTier {
+    uint64_t vehicles = 0, records = 0, events = 0, cycles = 0, q[kNQ] = {};
+};
+CenTier g_cen[3]; // 0 Tier I, 1 Tier P, 2 not running / unknown
+uint64_t g_cen_runs = 0;
+
+constexpr int kReuseWords = 0x3c0 / 4; // the largest record's 4-byte words
+struct ReuseAcc {
+    uint64_t records = 0, same = 0, same_loose = 0, vehicles = 0, veh_same = 0, cyc = 0, cyc_same = 0;
+    uint64_t q_rec[kNQ] = {}, q_same[kNQ] = {};
+    // which words of a differing record differ (count), and the last differing pair seen (previous, current)
+    uint32_t w_diff[kNQ][kReuseWords] = {}, w_prev[kNQ][kReuseWords] = {}, w_cur[kNQ][kReuseWords] = {};
+};
+ReuseAcc g_reuse[3];
+bool g_reuse_census = false;
+std::unordered_map<uintptr_t, std::vector<uint8_t>> g_reuse_prev, g_reuse_next;
+
+void census_reuse(const SegRef& r, int t)
+{
+    const Seg& s = *r.s;
+    std::vector<uint8_t> cur;
+    size_t bytes = 0;
+    for (int q = 0; q < kNQ; q++) bytes += size_t(s.end[q] - s.start[q]) * kQueues[q].rec;
+    cur.reserve(bytes + kNQ * 4);
+    for (int q = 0; q < kNQ; q++) { // layout: per queue a u32 count, then the records
+        const uint32_t n = s.end[q] - s.start[q];
+        cur.insert(cur.end(), reinterpret_cast<const uint8_t*>(&n), reinterpret_cast<const uint8_t*>(&n) + 4);
+        const Ring* src = reinterpret_cast<const Ring*>(r.p->list + kQueues[q].off);
+        for (uint32_t i = s.start[q]; i < s.end[q]; i++) {
+            const uint8_t* rec = reinterpret_cast<const uint8_t*>(src->data) + size_t(i % src->cap) * kQueues[q].rec;
+            cur.insert(cur.end(), rec, rec + kQueues[q].rec);
+        }
+    }
+    ReuseAcc& a = g_reuse[t];
+    a.vehicles++;
+    a.cyc += s.cycles;
+    auto it = g_reuse_prev.find(s.entry);
+    bool all = it != g_reuse_prev.end() && it->second.size() == cur.size();
+    size_t po = 0, co = 0;
+    for (int q = 0; q < kNQ; q++) {
+        uint32_t n = 0, pn = 0;
+        memcpy(&n, cur.data() + co, 4);
+        co += 4;
+        const bool have = it != g_reuse_prev.end() && po + 4 <= it->second.size();
+        if (have) memcpy(&pn, it->second.data() + po, 4), po += 4;
+        const uint32_t rec = kQueues[q].rec;
+        for (uint32_t i = 0; i < n; i++) {
+            a.records++, a.q_rec[q]++;
+            const uint8_t* c = cur.data() + co + size_t(i) * rec;
+            const bool cmp = have && i < pn && po + size_t(i + 1) * rec <= it->second.size();
+            const uint8_t* pr = cmp ? it->second.data() + po + size_t(i) * rec : nullptr;
+            const bool eq = cmp && memcmp(c, pr, rec) == 0;
+            const bool eql = cmp && memcmp(c, pr, rec - 8) == 0;
+            if (eq) a.same++, a.q_same[q]++;
+            else if (cmp)
+                for (uint32_t w = 0; w < rec / 4 && w < uint32_t(kReuseWords); w++) {
+                    uint32_t x, y;
+                    memcpy(&x, pr + 4 * w, 4), memcpy(&y, c + 4 * w, 4);
+                    if (x != y) a.w_diff[q][w]++, a.w_prev[q][w] = x, a.w_cur[q][w] = y;
+                }
+            if (eql) a.same_loose++;
+            all = all && eql;
+        }
+        all = all && n == pn;
+        co += size_t(n) * rec;
+        if (have) po += size_t(pn) * rec;
+    }
+    if (all) a.veh_same++, a.cyc_same += s.cycles;
+    g_reuse_next[s.entry] = std::move(cur);
+}
+
+void census_fold()
+{
+    g_cen_runs++;
+    for (const SegRef& r : g_order) {
+        const Seg& s = *r.s;
+        int t = 2;
+        if (rd_entry_type(s.entry) == 5) {
+            const int vt = census_vehicle_tier(*reinterpret_cast<const uintptr_t*>(s.entry + 8));
+            if (vt == 0 || vt == 1) t = vt;
+        }
+        if (g_reuse_census) census_reuse(r, t);
+        CenTier& c = g_cen[t];
+        c.vehicles++;
+        c.cycles += s.cycles;
+        c.events += s.end[kEv] - s.start[kEv];
+        for (int q = 0; q < kNQ; q++) {
+            c.q[q] += s.end[q] - s.start[q];
+            c.records += s.end[q] - s.start[q];
+        }
+    }
+    g_reuse_prev.swap(g_reuse_next);
+    g_reuse_next.clear();
+}
+
+void census_log(double cyc_ms)
+{
+    if (!g_cen_runs) return;
+    const double n = double(g_cen_runs);
+    uint64_t rec = 0, cyc = 0;
+    for (const CenTier& c : g_cen) rec += c.records, cyc += c.cycles;
+    static const char* const kName[3] = {"Tier I", "Tier P", "not running (F) / unknown"};
+    for (int t = 0; t < 3; t++) {
+        const CenTier& c = g_cen[t];
+        std::string qs;
+        for (int q = 0; q < kNQ; q++) {
+            if (!c.q[q]) continue;
+            char buf[48];
+            snprintf(buf, sizeof buf, "%s+0x%x:%.0f", qs.empty() ? "" : " ", kQueues[q].off, c.q[q] / n);
+            qs += buf;
+        }
+        swlog("render census 5s: %-26s %5.1f vehicles, %6.0f records (%4.1f%%), %4.0f events, draw %.3f thread-ms (%4.1f%%) per run; "
+              "records by queue: %s",
+              kName[t], c.vehicles / n, c.records / n, rec ? 100.0 * c.records / rec : 0.0, c.events / n, c.cycles / cyc_ms / n,
+              cyc ? 100.0 * c.cycles / cyc : 0.0, qs.empty() ? "none" : qs.c_str());
+    }
+    swlog("render census 5s: G-C4 upper bound (Tier P + F, %llu runs): %.0f%% of records, %.0f%% of draw time",
+          static_cast<unsigned long long>(g_cen_runs), rec ? 100.0 * (g_cen[1].records + g_cen[2].records) / rec : 0.0,
+          cyc ? 100.0 * (g_cen[1].cycles + g_cen[2].cycles) / cyc : 0.0);
+    for (int t = 0; t < 3; t++) {
+        const ReuseAcc& a = g_reuse[t];
+        if (!a.records) continue;
+        std::string qs;
+        for (int q = 0; q < kNQ; q++) {
+            if (a.q_rec[q] < n) continue; // under one record per run
+            char buf[40];
+            snprintf(buf, sizeof buf, "%s+0x%x:%.0f%%", qs.empty() ? "" : " ", kQueues[q].off, 100.0 * a.q_same[q] / a.q_rec[q]);
+            qs += buf;
+        }
+        swlog("render reuse 5s: %-26s records identical to the previous prep %.1f%% (%.1f%% without their last 8 bytes); whole "
+              "vehicles identical %.1f%% of %.1f, their draw %.3f of %.3f thread-ms per run; by queue %s",
+              kName[t], 100.0 * a.same / a.records, 100.0 * a.same_loose / a.records, a.vehicles ? 100.0 * a.veh_same / a.vehicles : 0.0,
+              a.vehicles / n, a.cyc_same / cyc_ms / n, a.cyc / cyc_ms / n, qs.empty() ? "-" : qs.c_str());
+        for (int q = 0; q < kNQ; q++) { // the queues with many differing records: which words differ
+            const uint64_t differ = a.q_rec[q] - a.q_same[q];
+            if (differ < 20 * n) continue;
+            int order[kReuseWords];
+            const int words = int(std::min<uint32_t>(kQueues[q].rec / 4, kReuseWords));
+            for (int w = 0; w < words; w++) order[w] = w;
+            std::sort(order, order + words, [&](int x, int y) { return a.w_diff[q][x] > a.w_diff[q][y]; });
+            std::string ws;
+            for (int k = 0; k < words && k < 12 && a.w_diff[q][order[k]]; k++) {
+                const int w = order[k];
+                float fp, fc;
+                memcpy(&fp, &a.w_prev[q][w], 4), memcpy(&fc, &a.w_cur[q][w], 4);
+                char buf[96];
+                snprintf(buf, sizeof buf, " +0x%x %.0f%% (%08x %g -> %08x %g)", 4 * w, 100.0 * a.w_diff[q][w] / differ, a.w_prev[q][w], fp,
+                         a.w_cur[q][w], fc);
+                ws += buf;
+            }
+            swlog("render reuse 5s: %-26s queue +0x%x (%u-byte records, %.0f differ per run): words differing%s", kName[t], kQueues[q].off,
+                  kQueues[q].rec, double(differ) / n, ws.c_str());
+        }
+    }
+    for (ReuseAcc& a : g_reuse) a = ReuseAcc{};
+    for (CenTier& c : g_cen) c = CenTier{};
+    g_cen_runs = 0;
+}
+
 // --- the loop -------------------------------------------------------------------------------------------------------
 bool g_frame_bad_logged = false;
 
 extern "C" int __fastcall rp_run(Ctx* c)
 {
+    unseen_prep_begin(c->gpr[R13]); // nothing unless [render] unseen_far is set; the original loop below uses it too
     if (g_mode == kOff || g_disabled.load(std::memory_order_relaxed)) return 0;
+    if (direct_phase()) {
+        g_st.original++;
+        maybe_log();
+        return 0;
+    }
     uint64_t t0 = __rdtsc();
     g_main = *c;
     g_lo = c->gpr[RSP];
@@ -802,7 +943,9 @@ extern "C" int __fastcall rp_run(Ctx* c)
     for (int i = 0; i < n; i++) reset_shadows(g_parts[i]);
     uint64_t assigned = 0;
     for (const SegRef& r : g_order) assigned += g_owner.count(r.s->entry);
+    if (lab_census()) census_fold();
     update_costs();
+    unseen_prep_end(g_list);
 
     g_st.runs++;
     g_st.cycles += __rdtsc() - t0;
@@ -836,7 +979,6 @@ struct Asm {
         memcpy(p, &v, 8);
         p += 8;
     }
-    // modrm for [base + disp32] with reg field r (SIB when the base is rsp / r12)
     void mem(int r, int base, int32_t disp)
     {
         *p++ = uint8_t(0x80 | ((r & 7) << 3) | (base & 7));
@@ -864,7 +1006,7 @@ struct Asm {
         mem(x, base, disp);
     }
     void mov_rax(uint64_t v) { b({0x48, 0xB8}), d64(v); }
-    void jmp_abs(uint64_t v) { b({0xFF, 0x25, 0, 0, 0, 0}), d64(v); } // jmp [rip+0]
+    void jmp_abs(uint64_t v) { b({0xFF, 0x25, 0, 0, 0, 0}), d64(v); }
     uint8_t* align()
     {
         while (reinterpret_cast<uintptr_t>(p) & 15) *p++ = 0xCC;
@@ -877,7 +1019,7 @@ constexpr int32_t kCtxAt = 0x20, kStubFrame = 0x200;
 uint8_t* make_entry_stub(Asm& a)
 {
     uint8_t* start = a.align();
-    a.b({0x48, 0x81, 0xEC}), a.d32(kStubFrame); // sub rsp, 0x200
+    a.b({0x48, 0x81, 0xEC}), a.d32(kStubFrame);
     for (int r = 0; r < 16; r++)
         if (r != RSP) a.mov_store(RSP, kCtxAt + 8 * r, r);
     a.b({0x48, 0x8D, 0x84, 0x24}), a.d32(kStubFrame);
@@ -885,26 +1027,26 @@ uint8_t* make_entry_stub(Asm& a)
     for (int x = 0; x < 16; x++) a.movdqu(true, x, RSP, kCtxAt + 0x80 + 16 * x);
     a.b({0x48, 0x8D, 0x8C, 0x24}), a.d32(kCtxAt);
     a.mov_rax(reinterpret_cast<uint64_t>(&rp_run));
-    a.b({0xFF, 0xD0});                                // call rax
-    a.b({0x85, 0xC0});                                // test eax, eax
+    a.b({0xFF, 0xD0});
+    a.b({0x85, 0xC0});
     a.b({0x0F, 0x85}); uint8_t* jdone = a.p; a.d32(0); // jnz done
     // original loop: every register back, replay the patched instruction
     for (int x = 0; x < 16; x++) a.movdqu(false, x, RSP, kCtxAt + 0x80 + 16 * x);
     for (int r = 1; r < 16; r++)
         if (r != RSP) a.mov_load(r, RSP, kCtxAt + 8 * r);
     a.mov_load(RAX, RSP, kCtxAt);
-    a.b({0x48, 0x81, 0xC4}), a.d32(kStubFrame);       // add rsp, 0x200
+    a.b({0x48, 0x81, 0xC4}), a.d32(kStubFrame);
     a.b({0x48, 0x8D, 0x95, 0x50, 0x03, 0x00, 0x00});
     a.jmp_abs(live(kLoopEntryNext));
     // done: callee-saved registers are still the entry's (rp_run keeps them); reload the loop's constants
     uint8_t* done = a.p;
     int32_t rel = static_cast<int32_t>(done - (jdone + 4));
     memcpy(jdone, &rel, 4);
-    a.b({0x48, 0x81, 0xC4}), a.d32(kStubFrame);       // add rsp, 0x200
+    a.b({0x48, 0x81, 0xC4}), a.d32(kStubFrame);
     a.mov_rax(live(kConstXmm10));
-    a.b({0xF3, 0x44, 0x0F, 0x10, 0x10});              // movss xmm10, [rax]
+    a.b({0xF3, 0x44, 0x0F, 0x10, 0x10});
     a.mov_rax(live(kConstXmm11));
-    a.b({0xF3, 0x44, 0x0F, 0x10, 0x18});              // movss xmm11, [rax]
+    a.b({0xF3, 0x44, 0x0F, 0x10, 0x18});
     a.b({0x49, 0x8D, 0x8F, 0x78, 0x07, 0x00, 0x00});
     a.jmp_abs(live(kLoopExitNext));
     return start;
@@ -913,30 +1055,28 @@ uint8_t* make_entry_stub(Asm& a)
 uint8_t* make_exit_stub(Asm& a)
 {
     uint8_t* start = a.align();
-    a.b({0x48, 0x83, 0xEC, 0x20});                    // sub rsp, 0x20 (the loop's rsp is 16-aligned)
+    a.b({0x48, 0x83, 0xEC, 0x20});
     a.mov_rax(reinterpret_cast<uint64_t>(&rp_exit_participant));
-    a.b({0xFF, 0xD0});                                // call rax
-    a.b({0x48, 0x83, 0xC4, 0x20});                    // add rsp, 0x20
-    a.b({0x48, 0x85, 0xC0});                          // test rax, rax
+    a.b({0xFF, 0xD0});
+    a.b({0x48, 0x83, 0xC4, 0x20});
+    a.b({0x48, 0x85, 0xC0});
     a.b({0x74, 0x0F});
-    a.b({0x48, 0x89, 0xC1});                          // mov rcx, rax
+    a.b({0x48, 0x89, 0xC1});
     a.mov_rax(reinterpret_cast<uint64_t>(g_switch_out)); // 10 bytes
-    a.b({0xFF, 0xE0});                                // jmp rax
-    // normal: live here are only callee-saved registers and rsp, so the call above is harmless
+    a.b({0xFF, 0xE0});
     a.b({0x49, 0x8D, 0x8F, 0x78, 0x07, 0x00, 0x00});
     a.jmp_abs(live(kLoopExitNext));
     return start;
 }
 
-// switch_in(Participant* p): save the host's callee-saved registers and rsp in p, load p->clone, enter the loop
 uint8_t* make_switch_in(Asm& a)
 {
     uint8_t* start = a.align();
-    a.b({0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57}); // push rbx rbp rsi rdi r12-r15
-    a.b({0x48, 0x81, 0xEC}), a.d32(0xA8);             // sub rsp, 0xa8 (16-aligned, room for xmm6-15)
+    a.b({0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57});
+    a.b({0x48, 0x81, 0xEC}), a.d32(0xA8);
     for (int x = 6; x < 16; x++) a.movdqu(true, x, RSP, 16 * (x - 6));
-    a.mov_store(RCX, 0, RSP);                         // p->host_rsp = rsp
-    a.mov_load(RAX, RCX, 8);                          // rax = p->clone
+    a.mov_store(RCX, 0, RSP);
+    a.mov_load(RAX, RCX, 8);
     for (int x = 0; x < 16; x++) a.movdqu(false, x, RAX, 0x80 + 16 * x);
     for (int r = 1; r < 16; r++)
         if (r != RSP) a.mov_load(r, RAX, 8 * r);
@@ -947,33 +1087,38 @@ uint8_t* make_switch_in(Asm& a)
     return start;
 }
 
-// switch_out (jumped to with rcx = participant at the loop's end): back to switch_in's caller
 uint8_t* make_switch_out(Asm& a)
 {
     uint8_t* start = a.align();
-    a.mov_load(RSP, RCX, 0);                          // rsp = p->host_rsp
+    a.mov_load(RSP, RCX, 0);
     for (int x = 6; x < 16; x++) a.movdqu(false, x, RSP, 16 * (x - 6));
-    a.b({0x48, 0x81, 0xC4}), a.d32(0xA8);             // add rsp, 0xa8
-    a.b({0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B}); // pop r15-r12 rdi rsi rbp rbx
+    a.b({0x48, 0x81, 0xC4}), a.d32(0xA8);
+    a.b({0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B});
     a.b({0xC3});                                      // ret
     return start;
 }
 
 void* g_prep_tramp = nullptr;
-uint8_t* make_prep_stub(Asm& a)
+uint8_t* make_prep_stub(Asm& a, uint8_t** end)
 {
     uint8_t* start = a.align();
     a.b({0x51, 0x52, 0x41, 0x50, 0x41, 0x51});
     a.b({0x48, 0x83, 0xEC, 0x68});
     for (int x = 0; x < 4; x++) a.movdqu(true, x, RSP, 0x20 + 16 * x);
     a.mov_rax(reinterpret_cast<uint64_t>(&rp_prep_begins));
-    a.b({0xFF, 0xD0});                                // call rax
+    a.b({0xFF, 0xD0});
     for (int x = 0; x < 4; x++) a.movdqu(false, x, RSP, 0x20 + 16 * x);
-    a.b({0x48, 0x83, 0xC4, 0x68});                    // add rsp, 0x68
-    a.b({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});
     a.mov_rax(reinterpret_cast<uint64_t>(&g_prep_tramp));
-    a.b({0xFF, 0x20});                                // jmp [rax]
+    a.b({0x48, 0x83, 0xC4, 0x68});
+    a.b({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});
+    a.b({0x48, 0xFF, 0x20});
+    *end = a.p;
     return start;
+}
+const uint8_t* prep_stub_info(stub_frame::Table& t)
+{
+    namespace u = swml4::patch::unwind;
+    return t.info(stub_frame::Codes{}.alloc(10, 0x68).push(6, u::r9).push(4, u::r8).push(2, u::rdx).push(1, u::rcx), 10);
 }
 
 uint8_t* alloc_near(uintptr_t target, size_t size)
@@ -1012,17 +1157,24 @@ bool setup_heaps(const std::wstring& ini, bool prep, bool own_free = false)
 {
     bool ser = GetPrivateProfileIntW(L"serialize", L"private_heap", 1, ini.c_str()) != 0;
     g_upd_pool = GetPrivateProfileIntW(L"heap", L"update_pool", 0, ini.c_str()) != 0;
-    if (!prep && !ser && !g_upd_pool) return false;
+    g_big_mode = std::min(3, int(GetPrivateProfileIntW(L"render", L"big_pool", 1, ini.c_str())));
+    g_big_period_ms = 1000ull * std::max(10u, GetPrivateProfileIntW(L"render", L"big_pool_period_s", 60, ini.c_str()));
+    if (dedicated_server()) g_big_mode = 0; // nothing rendered there: render prep's blocks are what it's for
+    if (!prep && !ser && !g_upd_pool && !g_big_mode) return false;
     if (prep)
         for (int i = 0; i < g_threads && i < 62; i++)
             if (HANDLE h = HeapCreate(0, 1 << 20, 0)) g_heaps[g_nheaps++] = h;
     if (prep && g_nheaps != g_threads) return false;
-    if (ser)
+    if (ser) {
+        g_block_cache = GetPrivateProfileIntW(L"serialize", L"block_cache", 1, settings_ini()) != 0;
         if ((g_ser_heap = HeapCreate(0, 1 << 20, 0))) {
             g_heaps[g_nheaps++] = g_ser_heap; // blocks too big for the pool
             g_heaps[g_nheaps++] = kPoolMarker;
         }
+    }
     if (g_upd_pool && (!g_nheaps || g_heaps[g_nheaps - 1] != kPoolMarker)) g_heaps[g_nheaps++] = kPoolMarker;
+    if (g_big_mode && g_nheaps < int(std::size(g_heaps))) g_heaps[g_nheaps++] = kBigMarker;
+    else if (g_big_mode) g_big_mode = 0; // no room to recognise its blocks: off
     bool ok = hook_game(kAlignedMalloc, reinterpret_cast<void*>(&amalloc_detour), reinterpret_cast<void**>(&g_amalloc_orig)) &&
               hook_game(kAlignedRealloc, reinterpret_cast<void*>(&arealloc_detour), reinterpret_cast<void**>(&g_arealloc_orig));
     // render_scratch.cpp installs before this file (link order) and hooks _aligned_free only when it runs; it stays off on
@@ -1041,7 +1193,36 @@ bool setup_heaps(const std::wstring& ini, bool prep, bool own_free = false)
         swlog("private heaps: hooking _aligned_malloc / _aligned_realloc FAILED; shared heap");
         g_ser_heap = nullptr;
         g_upd_pool = false;
+        g_big_mode = 0;
         return false;
+    }
+    if (g_big_mode) {
+        const bool big_ok = swml()->on_loop(swml_self(), [](void*) {
+                if (!tl_big && free_hook_live()) tl_big = true;
+                static uint64_t last = 0;
+                const uint64_t now = GetTickCount64();
+                if (!last) last = now;
+                if (now - last < 5000) return;
+                last = now;
+                if (g_big_mode == 3) {
+                    char h[256];
+                    int o = 0;
+                    for (int c = 0; c <= kBigClasses; c++)
+                        o += snprintf(h + o, sizeof h - o, " %s%lluK:%llu", c == kBigClasses ? ">" : "<=",
+                                      (unsigned long long)((kBigMin << std::min(c, kBigClasses - 1)) >> 10),
+                                      (unsigned long long)g_big_hist[c].exchange(0));
+                    swlog("big pool 5s: count only, %llu update-thread blocks >= 64 KB (%.1f MB),%s",
+                          (unsigned long long)g_big_seen.exchange(0), g_big_bytes.exchange(0) / 1048576.0, h);
+                    return;
+                }
+                swlog("big pool 5s: %s, phase %s, %llu from the cache, %llu new, %llu kept on free, %llu released; %.1f MB cached",
+                      g_big_mode == 2 ? "A/B" : "on", big_phase() ? "ON" : "off", (unsigned long long)g_bigp.hits.exchange(0),
+                      (unsigned long long)g_bigp.fresh.exchange(0), (unsigned long long)g_bigp.kept.exchange(0),
+                      (unsigned long long)g_bigp.released.exchange(0), g_bigp.cached.load() / 1048576.0);
+            }, nullptr, nullptr, nullptr);
+        if (!big_ok) g_big_mode = 0;
+        swlog(g_big_mode ? "big pool: %s (the update thread's blocks >= 64 KB recycled by size class; \"big pool 5s\" lines)"
+                         : "big pool: no game loop events; off", g_big_mode == 3 ? "count only" : g_big_mode == 2 ? "A/B" : "on");
     }
     if (g_upd_pool) {
         // the update thread's flag: set once the _aligned_free hook (render_scratch's or ours) is in place
@@ -1084,6 +1265,8 @@ bool install()
     GetPrivateProfileStringW(L"render", L"parallel_prep", L"parallel", mode, 32, ini.c_str());
     g_mode = !_wcsicmp(mode, L"single") ? kSingle : !_wcsicmp(mode, L"parallel") ? kParallel : kOff;
     if (!mt_area(L"rendering")) g_mode = kOff; // [multithreading] rendering=0
+    if (lab_census()) g_direct_ab_ms = 1000ull * GetPrivateProfileIntW(L"render", L"prep_direct_ab_s", 0, ini.c_str());
+    if (lab_census()) g_reuse_census = GetPrivateProfileIntW(L"lab", L"render_reuse_census", 0, ini.c_str()) != 0;
     if (g_mode == kOff) {
         setup_heaps(ini, false);
         swlog("render prep loop: off (multithreaded rendering off, or [render] parallel_prep=off)");
@@ -1096,7 +1279,7 @@ bool install()
         return false;
     }
     int threads = static_cast<int>(GetPrivateProfileIntW(L"render", L"prep_threads", 0, ini.c_str()));
-    if (threads <= 0) threads = std::min(6, std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 2));
+    if (threads <= 0) threads = auto_threads(6);
     g_threads = g_mode == kParallel ? std::max(1, threads) : 1;
 
     // Install before patching the loop or starting any worker. Shared mesh ownership is not
@@ -1120,8 +1303,14 @@ bool install()
     g_switch_in = reinterpret_cast<SwitchIn_t>(make_switch_in(a));
     uint8_t* exit_stub = make_exit_stub(a);
     uint8_t* entry_stub = make_entry_stub(a);
-    uint8_t* prep_stub = make_prep_stub(a);
+    uint8_t* prep_end = nullptr;
+    uint8_t* prep_stub = make_prep_stub(a, &prep_end);
     FlushInstructionCache(GetCurrentProcess(), mem, a.p - mem);
+    if (a.p <= mem + 2048) { // the prep stub's frame (the fiber switch stubs have none: they change stacks)
+        stub_frame::Table unwind(mem, mem + 2048, mem + 4096, 1);
+        unwind.add(prep_stub, prep_end, prep_stub_info(unwind));
+        if (!unwind.commit()) swlog("render prep loop: the entry stub's unwind data couldn't be registered");
+    }
 
     for (int i = 0; i < g_threads; i++) {
         auto* p = static_cast<Participant*>(_aligned_malloc(sizeof(Participant), 64));

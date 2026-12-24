@@ -1,6 +1,9 @@
 
 #include "bullet_rtti.h"
+#include "sdk_v2.hpp"
+#include "trunk_sync_core.h"
 #include "game.h"
+#include "mesh_pairs.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
@@ -11,6 +14,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <vector>
 
 namespace {
 
@@ -114,7 +119,7 @@ constexpr size_t kWorldDispatcher = 0x28;               // btCollisionWorld::m_d
 constexpr int kDispNumManifolds = 8, kDispManifold = 9;
 constexpr size_t kManBody0 = 0x5d0, kManBody1 = 0x5d8, kManCount = 0x5e0, kManPoints = 0x10, kPointStride = 0x170,
                  kPointNormalOnB = 0x80, kPointDistance = 0xa0; // btPersistentManifold, btManifoldPoint (doubles)
-constexpr size_t kObjOrigin = 0x70, kObjShape = 0x188;
+constexpr size_t kObjXform = 0x10, kObjInterpXform = 0x90, kObjOrigin = 0x70, kObjShape = 0x188, kObjActivation = 0x1b0;
 constexpr int kShapeCompound = 31, kMaxContactsLogged = 6;
 
 const char* body_kind(const uint8_t* body)
@@ -345,6 +350,11 @@ void ensure_vehicle_filter(uint8_t* world)
         if (!cache || *reinterpret_cast<uintptr_t*>(cache) != g_cache_vtable) return;
         void*& slot = *reinterpret_cast<void**>(cache + kCacheFilter);
         if (slot == &g_vehicle_trunk_filter) return;
+        // The filter that leaves out pairs of two meshes (mesh_pairs.cpp) takes this place and asks this one for the others.
+        if (mesh_pairs::Filter* outer = mesh_pairs::filter()) {
+            outer->next.store(&g_vehicle_trunk_filter, std::memory_order_release);
+            if (slot == outer) return;
+        }
         if (slot) {
             if (!g_filter_conflict_logged) {
                 g_filter_conflict_logged = true;
@@ -505,6 +515,256 @@ int fix(uint8_t* m)
     return fixed;
 }
 
+// --- trunk sync ---
+constexpr const char* kTrunkTopic = "physics_fixes.trunks";
+constexpr uintptr_t kIsHost = 0x140ceb6ff;
+constexpr ULONGLONG kTrunkReapplyMs = 5000, kTrunkResendAllMs = 10000;
+ULONGLONG g_trunk_settle_ms = 3000; // a client trunk at rest this long (and this old) may be moved
+constexpr int kKnownMax = 256, kHostPosesMax = 512;
+struct Known {
+    const uint8_t* rec;
+    trunk_sync::Key key;
+    ULONGLONG made, rest_since, applied_at;
+    trunk_sync::Pose sent;    // host: the pose last sent
+    trunk_sync::Pose applied; // client: the host pose last applied
+    bool has_sent, has_applied;
+};
+struct HostPose {
+    trunk_sync::Key key;
+    trunk_sync::Pose pose;
+    ULONGLONG at;
+};
+struct Apply {
+    const void* obj; // compared with bodies' back-pointers only
+    trunk_sync::Pose pose;
+};
+bool g_sync = false;
+const volatile uint8_t* g_is_host_flag = nullptr;
+SRWLOCK g_sync_lock = SRWLOCK_INIT; // g_known, g_host_poses
+Known g_known[kKnownMax];
+int g_known_n = 0;
+HostPose g_host_poses[kHostPosesMax];
+int g_host_poses_n = 0;
+SRWLOCK g_apply_lock = SRWLOCK_INIT;
+std::vector<Apply> g_apply; // game lane -> physics thread
+std::atomic<bool> g_apply_pending{false};
+swml_handle g_sync_task = 0, g_sync_topic = 0;
+ULONGLONG g_last_full = 0, g_sync_log = 0;
+std::atomic<uint64_t> g_s_sent{0}, g_s_msgs{0}, g_s_peers{0}, g_s_recv{0}, g_s_bad{0}, g_s_queued{0}, g_s_moved{0},
+    g_s_far{0}, g_s_unknown{0}, g_s_faults{0};
+std::atomic<double> g_s_max_off{0};
+
+bool is_host() { return dedicated_server() || (g_is_host_flag && *g_is_host_flag); }
+
+// Fall detour: the newest record (trunk `id`) came from tree `index` of `group`.
+void remember_trunk(uint8_t* m, const uint8_t* group, uint32_t index, uint32_t id)
+{
+    trunk_sync::Key key{};
+    const uint8_t* rec = nullptr;
+    __try {
+        auto* data = *reinterpret_cast<uint8_t**>(m + g_count - 0x10);
+        const uint32_t cap = *reinterpret_cast<uint32_t*>(m + g_count - 8);
+        const uint32_t head = *reinterpret_cast<uint32_t*>(m + g_count - 4);
+        const uint32_t count = *reinterpret_cast<uint32_t*>(m + g_count);
+        if (!data || !cap || !count || count > cap) return;
+        rec = ring_record(data, cap, head, count - 1);
+        if (!rec || *reinterpret_cast<const uint32_t*>(rec + kRecId) != id) return;
+        memcpy(key.group, group + kGroupKey, sizeof key.group);
+        key.index = index;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    AcquireSRWLockExclusive(&g_sync_lock);
+    int at = -1;
+    for (int i = 0; i < g_known_n; i++)
+        if (g_known[i].rec == rec || g_known[i].key == key) at = i; // a record reused, or the tree felled again
+    if (at < 0) {
+        if (g_known_n == kKnownMax) { // full: the oldest goes (the ring holds 50)
+            memmove(g_known, g_known + 1, sizeof(Known) * (kKnownMax - 1));
+            g_known_n--;
+        }
+        at = g_known_n++;
+    }
+    g_known[at] = Known{rec, key, now, 0, 0, {}, {}, false, false};
+    ReleaseSRWLockExclusive(&g_sync_lock);
+}
+
+// A ring record's trunk body and its pose; false if it isn't one (yet).
+bool trunk_body(const uint8_t* rec, const uint8_t** obj_out, trunk_sync::Pose& pose, bool& rest)
+{
+    __try {
+        const auto* obj = *reinterpret_cast<const uint8_t* const*>(rec + kRecObject);
+        if (!obj) return false;
+        const auto* body = *reinterpret_cast<const uint8_t* const*>(obj + kObjBody);
+        if (!body || *reinterpret_cast<const uint8_t* const*>(body + kBodyUser) != obj ||
+            *reinterpret_cast<const int*>(body + kBodyType) != kRigidBody)
+            return false;
+        double basis[12], v[3], w[3];
+        memcpy(basis, body + kObjXform, sizeof basis);
+        memcpy(pose.pos, body + kObjOrigin, sizeof pose.pos);
+        memcpy(v, body + kBodyLinVel, sizeof v);
+        memcpy(w, body + kBodyAngVel, sizeof w);
+        trunk_sync::quat_from_basis(basis, pose.rot);
+        rest = trunk_sync::at_rest(v, w);
+        *obj_out = obj;
+        return trunk_sync::plausible(pose);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_s_faults.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+}
+
+// The ring's records now (game lane: the thread that changes the ring); false if unreadable.
+bool ring_now(uint8_t* m, std::vector<const uint8_t*>& out)
+{
+    out.clear();
+    __try {
+        auto* data = *reinterpret_cast<uint8_t**>(m + g_count - 0x10);
+        const uint32_t cap = *reinterpret_cast<uint32_t*>(m + g_count - 8);
+        const uint32_t head = *reinterpret_cast<uint32_t*>(m + g_count - 4);
+        const uint32_t count = *reinterpret_cast<uint32_t*>(m + g_count);
+        if (!data || !cap || count > cap || count > 4 * kMaxFallen) return false;
+        for (uint32_t i = 0; i < count; i++)
+            if (const uint8_t* rec = ring_record(data, cap, head, i)) out.push_back(rec);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void send_trunks(const std::vector<trunk_sync::Entry>& batch)
+{
+    std::vector<swml_peer> peers;
+    if (batch.empty() || swml2::peers(peers) != SWML_OK || peers.empty()) return;
+    for (size_t at = 0; at < batch.size(); at += trunk_sync::kPerMessage) {
+        uint8_t buf[trunk_sync::kMaxPayload];
+        const size_t n = std::min(trunk_sync::kPerMessage, batch.size() - at);
+        const size_t size = trunk_sync::pack(batch.data() + at, n, buf, sizeof buf);
+        for (const swml_peer& peer : peers) {
+            swml_handle op = 0;
+            if (swml2::send(peer, kTrunkTopic, buf, uint32_t(size), op) == SWML_OK) g_s_msgs.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    g_s_sent.fetch_add(batch.size(), std::memory_order_relaxed);
+    g_s_peers.store(peers.size(), std::memory_order_relaxed);
+}
+
+// Game lane, once a second (and right after a host pose arrives, on a client).
+void trunk_sync_pass()
+{
+    uint8_t* m = g_manager.load(std::memory_order_acquire);
+    std::vector<const uint8_t*> ring;
+    if (!m || !ring_now(m, ring)) return;
+    const ULONGLONG now = GetTickCount64();
+    const bool host = is_host();
+    const bool full = host && now - g_last_full >= kTrunkResendAllMs;
+    if (full) g_last_full = now;
+    std::vector<trunk_sync::Entry> batch;
+    std::vector<Apply> apply;
+    AcquireSRWLockExclusive(&g_sync_lock);
+    int w = 0;
+    for (int i = 0; i < g_known_n; i++) { // records that left the ring are forgotten
+        bool in = false;
+        for (const uint8_t* r : ring) in |= r == g_known[i].rec;
+        if (in) g_known[w++] = g_known[i];
+    }
+    g_known_n = w;
+    for (int i = 0; i < g_known_n; i++) {
+        Known& k = g_known[i];
+        const uint8_t* obj = nullptr;
+        trunk_sync::Pose pose{};
+        bool rest = false;
+        if (!trunk_body(k.rec, &obj, pose, rest)) continue;
+        if (!rest) {
+            k.rest_since = 0;
+            continue;
+        }
+        if (!k.rest_since) k.rest_since = now;
+        if (host) {
+            if (full || !k.has_sent || trunk_sync::differs(pose, k.sent, trunk_sync::kSendMoveM, trunk_sync::kSendTurn)) {
+                batch.push_back(trunk_sync::Entry{k.key, pose});
+                k.sent = pose, k.has_sent = true;
+            }
+            continue;
+        }
+        // client: the host's pose of this tree, if any
+        const HostPose* hp = nullptr;
+        for (int j = 0; j < g_host_poses_n; j++)
+            if (g_host_poses[j].key == k.key && now - g_host_poses[j].at <= trunk_sync::kHostPoseMs) hp = &g_host_poses[j];
+        if (!hp || now - k.rest_since < g_trunk_settle_ms || now - k.made < g_trunk_settle_ms) continue;
+        if (!trunk_sync::differs(pose, hp->pose, trunk_sync::kApplyMoveM, trunk_sync::kApplyTurn)) continue;
+        if (k.has_applied && !trunk_sync::differs(hp->pose, k.applied, 0.01, 0.01) && now - k.applied_at < kTrunkReapplyMs)
+            continue; // just put there; give it time
+        const double off = trunk_sync::distance(pose, hp->pose);
+        if (off > trunk_sync::kSameTrunkM) {
+            g_s_far.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        apply.push_back(Apply{obj, hp->pose});
+        k.applied = hp->pose, k.applied_at = now, k.has_applied = true;
+        if (off > g_s_max_off.load(std::memory_order_relaxed)) g_s_max_off.store(off, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&g_sync_lock);
+    if (host) {
+        send_trunks(batch);
+    } else if (!apply.empty()) {
+        AcquireSRWLockExclusive(&g_apply_lock);
+        g_apply.insert(g_apply.end(), apply.begin(), apply.end());
+        if (g_apply.size() > 256) g_apply.erase(g_apply.begin(), g_apply.end() - 256);
+        g_apply_pending.store(true, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_apply_lock);
+        g_s_queued.fetch_add(apply.size(), std::memory_order_relaxed);
+    }
+    if (now - g_sync_log >= 30000) {
+        if (g_sync_log && (g_s_sent || g_s_recv || g_s_queued || g_s_bad || g_s_faults))
+            swlog("trunk sync 30s: %s; %d trunks known; sent %llu poses in %llu messages to %llu peer(s); received %llu poses (%llu "
+                  "unreadable messages); %llu client trunks put where the host's rest (%llu done on the physics thread, farthest "
+                  "%.1f m), %llu left alone (another tree's: over %.0f m apart); %llu faults",
+                  host ? "host" : "client", g_known_n, (unsigned long long)g_s_sent.exchange(0), (unsigned long long)g_s_msgs.exchange(0),
+                  (unsigned long long)g_s_peers.load(), (unsigned long long)g_s_recv.exchange(0), (unsigned long long)g_s_bad.exchange(0),
+                  (unsigned long long)g_s_queued.exchange(0), (unsigned long long)g_s_moved.exchange(0), g_s_max_off.exchange(0),
+                  (unsigned long long)g_s_far.exchange(0), trunk_sync::kSameTrunkM, (unsigned long long)g_s_faults.exchange(0));
+        g_sync_log = now;
+    }
+}
+
+void on_trunk_task(const swml_event*, void*) { trunk_sync_pass(); }
+
+// Game lane: the host's poses.
+void on_trunks(const swml_event* event, void*)
+{
+    if (!event || event->data_size < sizeof(swml_peer) + sizeof(uint32_t) || is_host()) return;
+    const auto* msg = static_cast<const swml_network_message*>(event->data);
+    trunk_sync::Entry e[trunk_sync::kPerMessage];
+    const size_t n = msg->data_size <= SWML_NET_MAX_PAYLOAD ? trunk_sync::unpack(msg->data, msg->data_size, e, trunk_sync::kPerMessage) : 0;
+    if (!n) {
+        g_s_bad.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    AcquireSRWLockExclusive(&g_sync_lock);
+    for (size_t i = 0; i < n; i++) {
+        int at = -1;
+        for (int j = 0; j < g_host_poses_n; j++)
+            if (g_host_poses[j].key == e[i].key) at = j;
+        if (at < 0) {
+            if (g_host_poses_n == kHostPosesMax) { // the oldest heard goes
+                int old = 0;
+                for (int j = 1; j < g_host_poses_n; j++)
+                    if (g_host_poses[j].at < g_host_poses[old].at) old = j;
+                at = old;
+            } else {
+                at = g_host_poses_n++;
+            }
+        }
+        g_host_poses[at] = HostPose{e[i].key, e[i].pose, now};
+    }
+    ReleaseSRWLockExclusive(&g_sync_lock);
+    g_s_recv.fetch_add(n, std::memory_order_relaxed);
+    trunk_sync_pass();
+}
+
 void __fastcall fall_detour(void* m, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7, void* a8)
 {
     g_orig(m, a2, a3, a4, a5, a6, a7, a8);
@@ -513,6 +773,9 @@ void __fastcall fall_detour(void* m, void* a2, void* a3, void* a4, void* a5, voi
     if (g_launch || (g_log_falls && g_integrate_orig)) // the cap, and the contact log (both run before integration)
         if (const void* obj = newest_trunk(static_cast<uint8_t*>(m), static_cast<uint32_t>(uintptr_t(a4))))
             track_fall(obj, static_cast<uint32_t>(uintptr_t(a4)), GetTickCount64());
+    if (g_sync && a2)
+        remember_trunk(static_cast<uint8_t*>(m), static_cast<const uint8_t*>(a2), static_cast<uint32_t>(uintptr_t(a3)),
+                       static_cast<uint32_t>(uintptr_t(a4)));
     if (g_log_falls && a2) {
         char line[256];
         describe_fall(static_cast<uint8_t*>(m), static_cast<uint8_t*>(a2), static_cast<uint32_t>(uintptr_t(a3)),
@@ -532,7 +795,7 @@ size_t ring_count_offset(const uint8_t* f, size_t n, bool* pointers)
 {
     size_t disp = 0;
     bool stride = false, heap = false, lea_tag = false, store_tag = false;
-    for (size_t i = 0; i + 6 <= n; i++) { // opcode, ModRM, disp32 (+ imm8 for the compare)
+    for (size_t i = 0; i + 6 <= n; i++) {
         const uint8_t op = f[i], modrm = f[i + 1];
         uint32_t d;
         memcpy(&d, f + i + 2, 4);
@@ -541,7 +804,7 @@ size_t ring_count_offset(const uint8_t* f, size_t n, bool* pointers)
             disp = d;
         }
         if (op == 0x69 && (modrm & 0xC0) == 0xC0 && d == kRecord) stride = true;
-        if (op == 0xB9 && i + 5 <= n && memcmp(f + i + 1, "\xC8\0\0\0", 4) == 0) heap = true; // mov ecx, 0xc8
+        if (op == 0xB9 && i + 5 <= n && memcmp(f + i + 1, "\xC8\0\0\0", 4) == 0) heap = true;
         if (op == 0x8D && (modrm & 0xC0) == 0x80 && (modrm & 7) != 4 && d == kRecTag) lea_tag = true;
         if (op == 0x89 && (modrm & 0xC0) == 0x80 && (modrm & 7) != 4 && d == kObjTag) store_tag = true;
     }
@@ -568,7 +831,8 @@ bool install()
     // 0 (default): on a dedicated server, vehicles don't move fallen trunks, as on every vanilla client.
     const bool vehicle_filter =
         dedicated_server() && GetPrivateProfileIntW(L"fixes", L"fallen_tree_vehicles", 0, settings_ini()) == 0;
-    if (!g_fix_tags && !spin && !g_log_falls && !launch && !vehicle_filter) {
+    const bool sync = GetPrivateProfileIntW(L"fixes", L"trunk_sync", 1, settings_ini()) != 0;
+    if (!g_fix_tags && !spin && !g_log_falls && !launch && !vehicle_filter && !sync) {
         swlog("fallen trees: off in settings.ini");
         return true;
     }
@@ -629,6 +893,20 @@ bool install()
         g_cache_vtable = native_find_vtable("btHashedOverlappingPairCache");
         if (!g_bp_vtable || !g_cache_vtable) game_code_missing("the Bullet pair cache (fallen trees: vehicle filter)");
     }
+    if (sync) {
+        g_is_host_flag = server ? nullptr : game_ptr<const volatile uint8_t*>(kIsHost);
+        if (!server && !g_is_host_flag) {
+            swlog("fallen trees: trunk sync off (the host flag isn't known on this build)");
+        } else if (!swml2::api() || swml2::on(kTrunkTopic, &on_trunks, nullptr, g_sync_topic) != SWML_OK ||
+                   swml2::task(SWML_LANE_GAME, &on_trunk_task, nullptr, g_sync_task, 1000, 1000) != SWML_OK) {
+            swml2::cancel(g_sync_topic);
+            swlog("fallen trees: trunk sync off (the SDK's network or task service isn't available)");
+        } else {
+            g_sync = true;
+            swlog("fallen trees: trunk sync on (the host sends where its fallen trunks rest; a client puts its own trunk of the same "
+                  "tree there once both rest; needs Network Fixes on both PCs; \"trunk sync 30s\" lines)");
+        }
+    }
     const bool filter_ready = vehicle_filter && g_bp_vtable && g_cache_vtable;
     if (launch || filter_ready) {
         if (hook_bullet(kIntegrate, "btDiscreteDynamicsWorld", 35, reinterpret_cast<void*>(&integrate_launch_detour),
@@ -649,4 +927,51 @@ bool install()
 
 HookRegistrar reg{{"fallen trees", /*needs_known_build=*/true, &install}};
 
+// Physics thread, before a step: the queued client trunks are put where the host's rest.
+int apply_trunks(uint8_t* world, const std::vector<Apply>& todo)
+{
+    int moved = 0;
+    __try {
+        const int n = *reinterpret_cast<const int*>(world + 0x0c);
+        auto* const* objs = *reinterpret_cast<uint8_t* const* const*>(world + 0x18);
+        if (!objs || n <= 0 || n > 1000000) return 0;
+        for (int i = 0; i < n; i++) {
+            uint8_t* o = objs[i];
+            if (!o) continue;
+            const void* user = *reinterpret_cast<void* const*>(o + kBodyUser);
+            const Apply* a = nullptr;
+            for (const Apply& x : todo)
+                if (x.obj == user) a = &x;
+            if (!a || *reinterpret_cast<const int*>(o + kBodyType) != kRigidBody || (*reinterpret_cast<const int*>(o + kBodyFlags) & 3))
+                continue;
+            double basis[12];
+            trunk_sync::basis_from_quat(a->pose.rot, basis);
+            for (size_t at : {kObjXform, kObjInterpXform}) {
+                memcpy(o + at, basis, sizeof basis);
+                memcpy(o + at + 0x60, a->pose.pos, sizeof a->pose.pos);
+            }
+            double* v = reinterpret_cast<double*>(o + kBodyLinVel);
+            double* w = reinterpret_cast<double*>(o + kBodyAngVel);
+            for (int k = 0; k < 3; k++) v[k] = 0, w[k] = 0;
+            int& act = *reinterpret_cast<int*>(o + kObjActivation);
+            if (act == 2) act = 1; // asleep: awake for a step so its broadphase box follows, then it sleeps again
+            moved++;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_s_faults.fetch_add(1, std::memory_order_relaxed);
+    }
+    return moved;
+}
+
 } // namespace
+
+void fallen_trunks_before_step(void* world)
+{
+    if (!g_apply_pending.load(std::memory_order_acquire) || !world) return;
+    std::vector<Apply> todo;
+    AcquireSRWLockExclusive(&g_apply_lock);
+    todo.swap(g_apply);
+    g_apply_pending.store(false, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_apply_lock);
+    if (!todo.empty()) g_s_moved.fetch_add(uint64_t(apply_trunks(static_cast<uint8_t*>(world), todo)), std::memory_order_relaxed);
+}

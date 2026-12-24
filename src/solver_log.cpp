@@ -1,5 +1,9 @@
 
+#include "ab_turn.h"
+#include "cpus.h"
 #include "bullet_rtti.h"
+#include "census_kinds.h"
+#include "island_order.h"
 #include "phys_pool.h"
 #include "game.h"
 #include "hooks.h"
@@ -20,6 +24,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -195,6 +200,9 @@ bool g_in_process = false; // inside processIslands (batch flushes there are par
 bool g_split_now = false;
 bool g_collect = false;    // processIsland collects islands instead of solving them
 bool g_own_islands = true;
+AbTurn g_exact_turn{"exact_solver"}; // [solver] exact_order (2: on and off in turns, for measuring)
+bool g_exact = false;                // this step
+uint64_t g_chained = 0;              // units solved after another one because they share a body, since the last log
 uint64_t g_own_steps = 0, g_own_checked = 0, g_own_fallback = 0;
 int g_pending_islands = 0; // game path: islands handed to processIsland since the last solveGroup
 std::vector<Unit> g_slot_units[kMaxSlots];
@@ -340,6 +348,11 @@ struct Island {
     bool kinematic;
     int id; // processIsland's island id
     int far_class; // far_physics_island: 0 none, 1 every dynamic body held, 2 mixed
+    bool frozen;   // lightweight client: every dynamic body belongs to a vehicle frozen on this client
+    bool copies;   // lightweight client: every dynamic body is a host-moved copy (0x800), no joint can break or reports
+    int contacts = 0;
+    int all_manifolds = 0;      // with those that hold no points: the game counts them for its batches
+    struct Work* work = nullptr;
 };
 
 struct Work {
@@ -347,8 +360,14 @@ struct Work {
     int islands = 0;
     uint64_t cost = 0;
     bool held = false; // far physics: an island of held bodies (skipped on hold sub-steps, n x dt on the first)
+    uint64_t cyc = 0;
+    Work* next = nullptr;    // exact_order: to be solved after this one, on the same thread
+    bool kinematic = false;  // exact_order: holds an island with a kinematic body
     void clear()
     {
+        cyc = 0;
+        next = nullptr;
+        kinematic = false;
         bodies.clear();
         manifolds.clear();
         constraints.clear();
@@ -397,6 +416,12 @@ int island_of(const uint8_t* constraint)
 
 bool is_kinematic(const uint8_t* obj) { return obj && (read_int(obj, kObjFlags) & kCfKinematic) != 0; }
 bool is_dynamic(const uint8_t* obj) { return obj && (read_int(obj, kObjFlags) & (kCfStatic | kCfKinematic)) == 0; }
+
+constexpr int kCfDriven = 0x800;
+constexpr size_t kConBreak = 0x18, kConEnabled = 0x20, kConNeedsFeedback = 0x21, kConApplied = 0x38, kConFeedback = 0x48;
+struct Island;
+bool copies_only(const Island& is, const std::vector<void*>& body_buf);
+void refresh_joints(const Island& is);
 
 // --- per-step checks (see the header) ---------------------------------------------------------------------------
 constexpr size_t kJointRowsCount = 0x4c, kJointRowsData = 0x58, kJointRowStride = 0x120, kJointRowConstraint = 0x108;
@@ -518,10 +543,13 @@ void run_work(int slot)
     for (;;) {
         int i = g_next.fetch_add(1, std::memory_order_relaxed);
         if (i >= g_nwork) return;
-        Work* w = g_order[i];
-        run_unit(slot, w->islands, g_solvers[slot], w->bodies.data(), static_cast<int>(w->bodies.size()), w->manifolds.data(),
-                 static_cast<int>(w->manifolds.size()), w->constraints.data(), static_cast<int>(w->constraints.size()),
-                 w->held && g_long_scale > 0 ? static_cast<void*>(g_info_long) : g_info, g_debug, g_dispatcher);
+        for (Work* w = g_order[i]; w; w = w->next) {
+            uint64_t t0 = __rdtsc();
+            run_unit(slot, w->islands, g_solvers[slot], w->bodies.data(), static_cast<int>(w->bodies.size()), w->manifolds.data(),
+                     static_cast<int>(w->manifolds.size()), w->constraints.data(), static_cast<int>(w->constraints.size()),
+                     w->held && g_long_scale > 0 ? static_cast<void*>(g_info_long) : g_info, g_debug, g_dispatcher);
+            w->cyc = __rdtsc() - t0;
+        }
     }
 }
 
@@ -588,6 +616,145 @@ void describe_shared(size_t units_before)
           "%zu after merging%s", g_islands.size(), dup_ids, dup_bodies, same_island, kin_pairs, units_before, g_order.size(), ex);
 }
 
+struct CensusAgg {
+    uint64_t islands = 0, skipped = 0, bodies = 0, contacts = 0, joints = 0, cyc = 0;
+};
+std::map<uint32_t, CensusAgg> g_cen;
+uint64_t g_cen_steps = 0, g_cen_merged = 0, g_cen_unknown = 0;
+
+void census_fold(bool merged)
+{
+    g_cen_steps++;
+    if (merged) g_cen_merged++;
+    uint64_t step_cyc = 0, step_cost = 0;
+    for (const Work* head : g_order)
+        for (const Work* w = head; w; w = w->next) step_cyc += w->cyc;
+    for (const Island& is : g_islands)
+        if (is.work) step_cost += is.cost;
+    for (const Island& is : g_islands) {
+        uint32_t kinds = 0;
+        for (int k = 0; k < is.nbodies; k++) {
+            auto b = static_cast<const uint8_t*>(g_body_buf[is.body_off + k]);
+            if (!is_dynamic(b)) continue;
+            census_kinds::Kind kind = census_kind_of(b);
+            if (kind == census_kinds::kUnknown) g_cen_unknown++;
+            kinds |= census_kinds::bit(kind);
+        }
+        CensusAgg& a = g_cen[kinds];
+        a.islands++;
+        a.bodies += is.nbodies;
+        a.contacts += is.contacts;
+        a.joints += is.nconstraints;
+        if (!is.work) a.skipped++;
+        else if (step_cost) a.cyc += uint64_t(double(step_cyc) * double(is.cost) / double(step_cost));
+    }
+}
+
+std::string kinds_label(uint32_t kinds)
+{
+    std::string s;
+    for (int k = 0; k < census_kinds::kKindN; k++)
+        if (kinds & (1u << k)) {
+            if (!s.empty()) s += "+";
+            s += census_kinds::kind_name(k);
+        }
+    return s.empty() ? "no dynamic body" : s;
+}
+
+void census_log(double cyc_per_ms)
+{
+    if (!g_cen_steps) {
+        swlog("solver census 5s: no islands collected (the solver isn't in parallel / serial mode, or no step ran)");
+        return;
+    }
+    double ss = double(g_cen_steps);
+    std::vector<std::pair<uint32_t, CensusAgg>> rows(g_cen.begin(), g_cen.end());
+    std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.second.cyc != b.second.cyc ? a.second.cyc > b.second.cyc
+                                                                                                   : a.second.islands > b.second.islands; });
+    uint64_t total = 0, pin_cyc = 0, pin_islands = 0, copies_skipped = 0;
+    for (auto& [k, a] : rows) {
+        total += a.cyc;
+        if (census_kinds::pinnable_island(k)) pin_cyc += a.cyc, pin_islands += a.islands - a.skipped;
+        copies_skipped += a.skipped;
+    }
+    swlog("solver census 5s: %llu sub-steps (%llu with merged units), solved islands' solveGroup %.3f thread-ms per sub-step; "
+          "C2 gate: islands of Tier P copies and pinned crew only %.1f per sub-step, %.3f thread-ms (%.0f%%); %.1f islands left out "
+          "(frozen / copies only); %llu dynamic bodies of unknown kind",
+          static_cast<unsigned long long>(g_cen_steps), static_cast<unsigned long long>(g_cen_merged), total / cyc_per_ms / ss,
+          pin_islands / ss, pin_cyc / cyc_per_ms / ss, total ? 100.0 * pin_cyc / total : 0.0, copies_skipped / ss,
+          static_cast<unsigned long long>(g_cen_unknown));
+    for (size_t i = 0; i < rows.size() && i < 14; i++) {
+        const CensusAgg& a = rows[i].second;
+        swlog("  census islands [%s]%s: %.1f islands (%.1f left out), %.1f bodies, %.1f contacts, %.1f joints, %.3f thread-ms",
+              kinds_label(rows[i].first).c_str(), census_kinds::pinnable_island(rows[i].first) ? " (C2)" : "", a.islands / ss,
+              a.skipped / ss, a.bodies / ss, a.contacts / ss, a.joints / ss, a.cyc / cyc_per_ms / ss);
+    }
+    g_cen.clear();
+    g_cen_steps = g_cen_merged = g_cen_unknown = 0;
+}
+
+// exact_order: g_order holds the units in the game's order. Units that share a dynamic body, and all with a kinematic one, are put
+// one behind the other, so that the later one starts from what the earlier one left, as on the game's one thread; g_order then holds
+// the first of each such row, the dearest rows first. Returns how many units follow another one.
+size_t chain_units(bool shared)
+{
+    static std::vector<int> parent;
+    static std::vector<uint64_t> cost;
+    static std::vector<std::pair<uint64_t, Work*>> heads;
+    static std::vector<Work*> last;
+    const int n = static_cast<int>(g_order.size());
+    parent.resize(size_t(n));
+    for (int i = 0; i < n; ++i) parent[size_t(i)] = i;
+    auto unite = [&](int a, int b) {
+        a = solver_units::uf_find(parent, a), b = solver_units::uf_find(parent, b);
+        if (a != b) parent[size_t(std::max(a, b))] = std::min(a, b); // the first unit of a row stands for it
+    };
+    int kinematic = -1;
+    for (int i = 0; i < n; ++i) {
+        if (!g_order[size_t(i)]->kinematic) continue;
+        if (kinematic >= 0) unite(kinematic, i);
+        else kinematic = i;
+    }
+    if (shared) {
+        std::unordered_map<const void*, int> owner;
+        auto mark = [&](const uint8_t* o, int unit) {
+            if (!is_dynamic(o)) return;
+            auto [it, fresh] = owner.emplace(o, unit);
+            if (!fresh) unite(it->second, unit);
+        };
+        for (int i = 0; i < n; ++i) {
+            const Work* w = g_order[size_t(i)];
+            for (void* b : w->bodies) mark(static_cast<const uint8_t*>(b), i);
+            for (void* m : w->manifolds) mark(read_ptr(m, kManBody0), i), mark(read_ptr(m, kManBody1), i);
+            for (void* c : w->constraints)
+                if (c) mark(read_ptr(c, kConA), i), mark(read_ptr(c, kConB), i);
+        }
+    }
+    size_t behind = 0;
+    cost.assign(size_t(n), 0);
+    last.assign(size_t(n), nullptr);
+    for (int i = 0; i < n; ++i) {
+        const size_t r = size_t(solver_units::uf_find(parent, i));
+        Work* w = g_order[size_t(i)];
+        cost[r] += w->cost;
+        if (last[r]) {
+            last[r]->next = w, ++behind;
+            // far physics sits a held unit out: not one that shares a body with a unit that is solved
+            if (!w->held)
+                for (Work* x = g_order[r]; x; x = x->next) x->held = false;
+            else w->held = last[r]->held;
+        }
+        last[r] = w;
+    }
+    heads.clear();
+    for (int i = 0; i < n; ++i)
+        if (parent[size_t(i)] == i) heads.emplace_back(cost[size_t(i)], g_order[size_t(i)]);
+    std::sort(heads.begin(), heads.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    g_order.clear();
+    for (auto& h : heads) g_order.push_back(h.second);
+    return behind;
+}
+
 // Solves the collected islands. False = nothing was solved (the caller runs the game's path).
 bool solve_collected(void* cb)
 {
@@ -610,7 +777,7 @@ bool solve_collected(void* cb)
     // units: kinematic islands together; islands at or over the batch size alone; smaller ones batched
     int batch = read_int(info, kInfoBatch);
     if (batch < 1 || batch > 1000000) batch = 128;
-    std::sort(g_islands.begin(), g_islands.end(), [](const Island& a, const Island& b) { return a.cost > b.cost; });
+    if (!g_exact) std::sort(g_islands.begin(), g_islands.end(), [](const Island& a, const Island& b) { return a.cost > b.cost; });
     size_t used = 0;
     auto next_work = [&]() -> Work* {
         if (used == g_work_pool.size()) g_work_pool.emplace_back();
@@ -621,27 +788,58 @@ bool solve_collected(void* cb)
     g_order.clear();
     Work* kin = nullptr;
     Work* small = nullptr;
-    for (const Island& is : g_islands) {
+    int in_batch = 0; // exact_order: contact lists and constraints the game would have in its batch by now
+    for (Island& is : g_islands) {
+        is.work = nullptr;
+        if (is.frozen && !is.kinematic) {
+            // Lightweight client: an island of vehicles frozen on this client is left out. Its bodies are the host's
+            // driven copies (flag 0x800): finish writes no velocity or transform back to them, so solving it changes
+            // nothing but its joints' applied impulses (and so whether a joint breaks here; the host decides breakage).
+            lightweight_client_note_island(is.nconstraints);
+            refresh_joints(is); // positions a stopped vehicle's door or part reports stay current for when it runs again
+            continue;
+        }
+        if (is.copies && !is.kinematic) {
+            const bool skip = lightweight_client_copies_mode() == 2;
+            lightweight_client_note_copies(is.nconstraints, skip);
+            if (skip) {
+                refresh_joints(is);
+                continue;
+            }
+        }
         if (is.far_class == 1 && !is.kinematic) { // far physics: alone, so it can be skipped or stepped long
             Work* w = next_work();
             w->add(is, g_body_buf, g_man_buf);
             w->held = true;
             g_order.push_back(w);
+            is.work = w;
+        } else if (g_exact) {
+            // the game's batches: islands one after the other until there are more contact lists and constraints than the batch size
+            if (!small) g_order.push_back(small = next_work()), in_batch = 0;
+            small->add(is, g_body_buf, g_man_buf);
+            small->kinematic |= is.kinematic;
+            is.work = small;
+            in_batch += is.all_manifolds + is.nconstraints;
+            if (is.kinematic) g_win.kinematic_islands++;
+            if (batch < 2 || in_batch > batch) small = nullptr;
         } else if (is.kinematic) {
             if (!kin) g_order.push_back(kin = next_work());
             kin->add(is, g_body_buf, g_man_buf);
+            is.work = kin;
             g_win.kinematic_islands++;
         } else if (is.nmanifolds + is.nconstraints >= batch) {
             Work* w = next_work();
             w->add(is, g_body_buf, g_man_buf);
             g_order.push_back(w);
+            is.work = w;
         } else {
             if (!small) g_order.push_back(small = next_work());
             small->add(is, g_body_buf, g_man_buf);
+            is.work = small;
             if (static_cast<int>(small->manifolds.size() + small->constraints.size()) >= batch) small = nullptr;
         }
     }
-    std::sort(g_order.begin(), g_order.end(), [](const Work* a, const Work* b) { return a->cost > b->cost; });
+    if (!g_exact) std::sort(g_order.begin(), g_order.end(), [](const Work* a, const Work* b) { return a->cost > b->cost; });
     g_nwork = static_cast<int>(g_order.size());
     g_next.store(0, std::memory_order_relaxed);
 
@@ -661,7 +859,11 @@ bool solve_collected(void* cb)
         if (nulls) g_chk_null_cons.fetch_add(nulls, std::memory_order_relaxed);
     } else {
         far_physics_solver_fallback(); // merged units can't keep held islands apart
-        ms = solver_units::merge_shared(g_order, access);
+        if (!g_exact) ms = solver_units::merge_shared(g_order, access);
+    }
+    if (g_exact) {
+        g_chained += chain_units(!clean);
+        g_nwork = static_cast<int>(g_order.size());
     }
     if (ms.shared_bodies) {
         g_merge_steps.fetch_add(1, std::memory_order_relaxed);
@@ -675,7 +877,7 @@ bool solve_collected(void* cb)
         g_nwork = static_cast<int>(g_order.size());
     }
     g_prep_cyc += t0 - tp;
-    bool disjoint = clean || units_disjoint(g_order); // after a merge: the full check, recorded
+    bool disjoint = clean || g_exact || units_disjoint(g_order); // after a merge: the full check, recorded
     uint64_t td = __rdtsc();
     g_disjoint_cyc += td - t0;
     if (!disjoint) return false;
@@ -693,7 +895,8 @@ bool solve_collected(void* cb)
         dt *= long_scale;
         memcpy(g_info_long + kInfoTimeStep, &dt, sizeof dt);
         int n = 0;
-        for (const Work* w : g_order) n += w->held;
+        for (const Work* head : g_order)
+            for (const Work* w = head; w; w = w->next) n += w->held;
         far_physics_note_units(0, n);
     }
     g_long_scale = long_scale;
@@ -701,6 +904,7 @@ bool solve_collected(void* cb)
     int helpers = g_mode == Mode::kParallel ? std::min(g_threads - 1, g_nwork - 1) : 0;
     phys_pool_run(helpers, &run_work_job, nullptr);
     g_wall_cyc += __rdtsc() - t0;
+    if (lab_census()) census_fold(ms.shared_bodies != 0);
     return true;
 }
 
@@ -768,6 +972,8 @@ void log_window(ULONGLONG now)
               static_cast<unsigned long long>(g_own_steps), static_cast<unsigned long long>(g_own_checked),
               static_cast<unsigned long long>(g_own_fallback));
         g_own_steps = g_own_checked = g_own_fallback = 0;
+        swlog("  the game's order: %s, %llu units solved after another they share a body with", g_exact_turn.state(), static_cast<unsigned long long>(g_chained));
+        g_chained = 0;
     }
     if (managed)
         swlog("  processIslands split: collecting %.3f, building units %.3f, shared-body check %.3f, solving %.3f ms/sub-step of wall"
@@ -907,6 +1113,10 @@ void __fastcall solve_constraints_detour(void* world, void* info)
     if (!g_win.start_ms) reset_window(now, next_window_mode());
     else if (now - g_win.start_ms >= 5000) {
         if (g_log) log_window(now);
+        if (lab_census()) {
+            double secs = (now - g_win.start_ms) / 1000.0;
+            census_log(double(__rdtsc() - g_win.start_tsc) / (secs * 1000.0));
+        }
         uint64_t steps = g_chk_steps.exchange(0), shared = g_chk_shared_steps.exchange(0);
         uint64_t refs = g_chk_shared_bodies.exchange(0), rows = g_chk_null_rows.exchange(0), cons = g_chk_null_cons.exchange(0);
         uint64_t msteps = g_merge_steps.exchange(0), mbodies = g_merge_bodies.exchange(0), munits = g_merge_units.exchange(0);
@@ -976,6 +1186,7 @@ void __fastcall process_islands_detour(void* mgr, void* dispatcher, void* world,
     g_in_process = true;
     uint64_t t0 = __rdtsc();
     if (managed) {
+        g_exact = g_exact_turn.on();
         g_islands.clear();
         g_body_buf.clear();
         g_man_buf.clear();
@@ -1054,10 +1265,65 @@ bool collect_island(void* cb, void** bodies, int nbodies, void** manifolds, int 
         is.kinematic = is_kinematic(read_ptr(c, kConA)) || is_kinematic(read_ptr(c, kConB));
     }
     is.cost = uint64_t(nbodies) + 2ull * contacts + 8ull * is.nconstraints + is.nmanifolds;
+    is.contacts = contacts;
+    is.all_manifolds = nmanifolds;
     is.far_class = far_physics_island(g_body_buf.data() + is.body_off, is.nbodies,
                                 [](const void* o) { return is_dynamic(static_cast<const uint8_t*>(o)); });
+    is.frozen = lightweight_client_island(g_body_buf.data() + is.body_off, is.nbodies,
+                                          [](const void* o) { return is_dynamic(static_cast<const uint8_t*>(o)); });
+    is.copies = !is.frozen && lightweight_client_copies_mode() && copies_only(is, g_body_buf);
     g_islands.push_back(is);
     return true;
+}
+
+bool copies_only(const Island& is, const std::vector<void*>& body_buf)
+{
+    // the island's own bodies (sorted copy): every dynamic body it touches through a joint or a manifold must be one of
+    // them (calculateSimulationIslands doesn't merge through joints / predictive manifolds that touch a 0x800 body, so a
+    // joint or manifold can reach into another island; that island is then solved without it: not the merged result)
+    thread_local std::vector<const void*> own;
+    own.assign(body_buf.begin() + is.body_off, body_buf.begin() + is.body_off + is.nbodies);
+    std::sort(own.begin(), own.end());
+    int dynamic = 0;
+    for (const void* b : own) {
+        auto o = static_cast<const uint8_t*>(b);
+        if (!is_dynamic(o)) continue;
+        if (!(read_int(o, kObjFlags) & kCfDriven)) return false;
+        dynamic++;
+    }
+    if (!dynamic) return false;
+    auto inside = [&](const uint8_t* o) {
+        return !o || !is_dynamic(o) || ((read_int(o, kObjFlags) & kCfDriven) && std::binary_search(own.begin(), own.end(), o));
+    };
+    for (int i = 0; i < is.nconstraints; i++) {
+        auto c = static_cast<const uint8_t*>(is.constraints[i]);
+        double brk;
+        memcpy(&brk, c + kConBreak, sizeof brk);
+        if (!(brk >= 1e18) || read_ptr(c, kConFeedback) || c[kConNeedsFeedback]) return false;
+        if (!inside(read_ptr(c, kConA)) || !inside(read_ptr(c, kConB))) return false;
+    }
+    for (int i = 0; i < is.nmanifolds; i++) {
+        auto m = static_cast<const uint8_t*>(g_man_buf[is.man_off + i]);
+        if (!inside(read_ptr(m, kManBody0)) || !inside(read_ptr(m, kManBody1))) return false;
+    }
+    return true;
+}
+
+using GetInfo1_t = void(__fastcall*)(void* constraint, void* info);
+void refresh_joints(const Island& is)
+{
+    struct Info1 {
+        int rows, nub;
+    } info;
+    for (int i = 0; i < is.nconstraints; i++) {
+        auto c = static_cast<uint8_t*>(is.constraints[i]);
+        if (!c || !c[kConEnabled]) continue;
+        const auto vt = *reinterpret_cast<const uintptr_t* const*>(c);
+        info = {0, 0};
+        reinterpret_cast<GetInfo1_t>(vt[3])(c, &info);
+        const double zero = 0.0;
+        memcpy(c + kConApplied, &zero, sizeof zero);
+    }
 }
 
 void __fastcall process_island_detour(void* cb, void** bodies, int nbodies, void** manifolds, int nmanifolds, int island)
@@ -1085,6 +1351,8 @@ constexpr size_t kMgrElemCount = 0x0c, kMgrElems = 0x18, kMgrManCount = 0x2c, kM
 constexpr size_t kWorldObjsData = 0x18, kObjActivation = 0x1b0;
 std::vector<int> g_ow_ids, g_ow_start;
 std::vector<void*> g_ow_mans, g_ow_bodies;
+island_order::Sorter g_sorter;
+std::vector<uint64_t> g_ow_entries; // exact_order: what it sorts
 
 bool own_walk(void* mgr, void* world, void* cb)
 {
@@ -1099,19 +1367,25 @@ bool own_walk(void* mgr, void* world, void* cb)
         // island id range: the elements' ids (union-find roots)
         int maxid = -1;
         for (int i = 0; i < ne; i++) maxid = std::max(maxid, elems[2 * i]);
-        g_ow_ids.resize(nm);
+        const bool exact = g_exact;
+        if (exact) g_ow_entries.resize(nm);
+        else g_ow_ids.resize(nm);
+        g_ow_start.assign(size_t(maxid) + 2, 0);
         for (int i = 0; i < nm; i++) {
             auto mf = static_cast<const uint8_t*>(mans[i]);
             int id = *reinterpret_cast<const int*>(*reinterpret_cast<const uint8_t* const*>(mf + kManBody0) + kObjIslandTag);
             if (id < 0) id = *reinterpret_cast<const int*>(*reinterpret_cast<const uint8_t* const*>(mf + kManBody1) + kObjIslandTag);
             if (id < 0 || id > maxid) return false; // the game's cursor would stall on it: leave it to the game
-            g_ow_ids[i] = id;
+            if (exact) g_ow_entries[i] = island_order::Sorter::entry(id, i);
+            else g_ow_ids[i] = id;
+            g_ow_start[id + 1]++;
         }
-        g_ow_start.assign(size_t(maxid) + 2, 0);
-        for (int i = 0; i < nm; i++) g_ow_start[g_ow_ids[i] + 1]++;
         for (int k = 1; k < maxid + 2; k++) g_ow_start[k] += g_ow_start[k - 1];
         g_ow_mans.resize(nm);
-        {
+        if (exact) {
+            g_sorter.sort(g_ow_entries.data(), nm, g_ow_start.data());
+            for (int k = 0; k < nm; k++) g_ow_mans[k] = mans[island_order::Sorter::which(g_ow_entries[k])];
+        } else {
             std::vector<int>& pos = g_ow_ids; // reuse: write cursor per manifold, computed below
             static std::vector<int> cur;
             cur.assign(g_ow_start.begin(), g_ow_start.end() - 1);
@@ -1149,7 +1423,7 @@ std::vector<IslandKey> snapshot_islands()
     for (const Island& is : g_islands) {
         IslandKey k{is.id, {g_body_buf.begin() + is.body_off, g_body_buf.begin() + is.body_off + is.nbodies},
                     {g_man_buf.begin() + is.man_off, g_man_buf.begin() + is.man_off + is.nmanifolds}};
-        std::sort(k.mans.begin(), k.mans.end());
+        if (!g_exact) std::sort(k.mans.begin(), k.mans.end());
         out.push_back(std::move(k));
     }
     return out;
@@ -1243,13 +1517,13 @@ bool install()
     g_log = GetPrivateProfileIntW(L"solver", L"log", 0, ini) != 0;
     g_split_alternate = GetPrivateProfileIntW(L"solver", L"split_alternate", 1, ini) != 0;
     g_own_islands = GetPrivateProfileIntW(L"solver", L"own_islands", 1, ini) != 0;
+    g_exact_turn.read(L"solver", L"exact_order", L"exact_order_period_s", mt_area(L"exact_order"));
     wchar_t mode[32] = L"";
     GetPrivateProfileStringW(L"solver", L"parallel", L"parallel", mode, 32, ini);
     g_mode = !_wcsicmp(mode, L"off") ? Mode::kGame : !_wcsicmp(mode, L"serial") ? Mode::kSerial : Mode::kParallel;
     if (!mt_area(L"physics")) g_mode = Mode::kGame; // [multithreading] physics=0: the game's own solver loop
     int threads = static_cast<int>(GetPrivateProfileIntW(L"solver", L"threads", 0, ini));
-    int hw = static_cast<int>(std::thread::hardware_concurrency());
-    if (threads <= 0) threads = std::min(hw - 2, 6);
+    if (threads <= 0) threads = auto_threads(6);
     g_threads = std::max(1, std::min({threads, kMaxSlots, phys_pool_threads()}));
     if (g_mode == Mode::kParallel && g_threads == 1) g_mode = Mode::kSerial;
     if (!g_log && g_mode == Mode::kGame) {
@@ -1301,10 +1575,10 @@ bool install()
         for (const auto& h : hooks)
             if (!hook_game(h.at, h.detour, h.orig)) return false;
     }
-    swlog("solver: %s%s, log %s (\"solver 5s\" blocks)",
+    swlog("solver: %s%s, the game's order %s, log %s (\"solver 5s\" blocks)",
           g_mode == Mode::kGame ? "game's own path" : g_mode == Mode::kSerial ? "islands collected, solved on the physics thread"
                                                                                  : "islands solved in parallel",
-          g_mode == Mode::kParallel ? (" on " + std::to_string(g_threads) + " threads").c_str() : "", g_log ? "on" : "off");
+          g_mode == Mode::kParallel ? (" on " + std::to_string(g_threads) + " threads").c_str() : "", g_exact_turn.state(), g_log ? "on" : "off");
     return true;
 }
 

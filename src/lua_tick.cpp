@@ -24,9 +24,11 @@ void install() {
     if (!GetPrivateProfileIntW(L"vehicle_logic", L"lua_borrow_tick_name", 0, settings_ini())) return;
     const Build* b = verified_live();
     if (!b) {
-        swlog("Lua tick name: build %08x not audited, or its native caller or lookup differs; original allocation retained", game_build());
+        swlog("Lua tick name: the native caller or lookup differs from every audited version (build %08x); original allocation retained", game_build());
         return;
     }
+    if (b->build != game_build())
+        swlog("Lua tick name: build %08x runs the code audited on %08x", game_build(), b->build);
     auto* site = reinterpret_cast<uint8_t*>(game_base() + b->callback_rva + b->window_offset);
     const auto bytes = replacement(*b);
     DWORD protection;

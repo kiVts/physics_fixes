@@ -17,7 +17,6 @@ namespace {
 constexpr uintptr_t kTest = 0x14048e810;
 constexpr int kSlots = 2048, kProbe = 8, kCheckEvery = 512;
 
-// returns a bool in al (callers test the low byte only: the upper bits of rax are left over on the miss path)
 using Test_t = uint8_t(__fastcall*)(const uint8_t* shape, const double* point, float* value, uint32_t* cell);
 Test_t g_orig = nullptr;
 std::atomic<bool> g_on{false};

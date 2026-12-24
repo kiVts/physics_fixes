@@ -138,6 +138,16 @@ uint64_t mix(uint64_t h, uint64_t v)
     return h * 0xff51afd7ed558ccdull;
 }
 
+double root_radius(const Node* root)
+{
+    double r2 = 0;
+    for (int c = 0; c < 8; c++) {
+        double x = (c & 1) ? root->mx[0] : root->mi[0], y = (c & 2) ? root->mx[1] : root->mi[1], z = (c & 4) ? root->mx[2] : root->mi[2];
+        r2 = std::fmax(r2, x * x + y * y + z * z);
+    }
+    return std::sqrt(r2);
+}
+
 bool hash_tree_raw(const Node* root, TreeInfo& t)
 {
     __try {
@@ -161,14 +171,9 @@ bool hash_tree_raw(const Node* root, TreeInfo& t)
                 g_stack.push_back(n->child[1]);
             }
         }
-        double r2 = 0;
-        for (int c = 0; c < 8; c++) {
-            double x = (c & 1) ? root->mx[0] : root->mi[0], y = (c & 2) ? root->mx[1] : root->mi[1], z = (c & 4) ? root->mx[2] : root->mi[2];
-            r2 = std::fmax(r2, x * x + y * y + z * z);
-        }
         t.hash = h;
         t.leaves = leaves;
-        t.radius = std::sqrt(r2);
+        t.radius = root_radius(root);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -289,22 +294,26 @@ void __fastcall walk_detour(const Node* r0, const Node* r1, const double* xform,
     bool moved = !fresh && !changed && movement_bound(xform, e.xform, e.radius1) > g_margin;
     bool hit = !fresh && !changed && !moved;
     if (!hit) {
-        TreeInfo ta = tree_info(r0), tb = tree_info(r1);
-        if (!ta.ok || !tb.ok) {
+        // Only moved: the trees are the ones hashed before, as far as anybody can tell, and the hashes are for the backstop
+        // above, which goes on from the last time it looked. (A vehicle rubbing against another is rebuilt in every step.)
+        const bool rehash = !moved;
+        TreeInfo ta, tb;
+        if (rehash) ta = tree_info(r0), tb = tree_info(r1);
+        else tb.radius = root_radius(r1);
+        if (rehash && (!ta.ok || !tb.ok)) {
             e.built_step = 0; // rebuilt next time
             g_walk(r0, r1, xform, cb, threshold);
             return;
         }
         record_walk(r0, r1, xform, cb, threshold + g_margin);
         e.pairs = g_rec;
-        e.hash0 = ta.hash;
-        e.hash1 = tb.hash;
+        if (rehash) e.hash0 = ta.hash, e.hash1 = tb.hash, e.checked_step = step;
         e.radius1 = tb.radius;
         e.s0 = s0;
         e.s1 = s1;
         e.gen = gen;
         e.threshold = threshold;
-        e.built_step = e.checked_step = step;
+        e.built_step = step;
         memcpy(e.xform, xform, sizeof e.xform);
         if (fresh) g_rebuilds_new++;
         else if (changed) g_rebuilds_tree++;

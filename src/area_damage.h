@@ -1,10 +1,12 @@
 #pragma once
 
 #include "area_damage_shapes.h"
+#include "stub_frame.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 namespace area_damage {
@@ -22,7 +24,6 @@ using code_shape::kAreaShapes;
 using code_shape::kOctreeShapes;
 using code_shape::kEntryShapes;
 
-// The cell constructor the skipped initialisation calls: zero 16 bytes at rcx, return rcx.
 inline constexpr uint8_t kCellCtor[] = {0x33, 0xC0, 0x48, 0x89, 0x01, 0x48, 0x89, 0x41, 0x08, 0x48, 0x8B, 0xC1, 0xC3};
 
 // --- sites --------------------------------------------------------------------------------------------------------
@@ -72,11 +73,9 @@ inline size_t rel32_target(const uint8_t* p, size_t insn_end)
 }
 
 struct Sites {
-    // the cell initialisation: "lea rbx, [rbp + cells]" (the jump goes here) ... loop ... ; resume after the loop
     size_t init = 0, init_resume = 0, ctor_call = 0; // ctor_call: offset of the call's E8
     size_t parts = 0, parts_found = 0, parts_missing = 0;
     int8_t part_list = 0;
-    // the two block searches (rbx = the entry, rdi = the block's cell); found / missing (r9d = count) as above
     size_t blocks[2] = {}, blocks_found[2] = {}, blocks_missing[2] = {};
     // the call instructions (E8) to the octree lookup and to the breach entry lookup, and their targets (offsets)
     size_t octree_calls[2] = {}, entry_calls[2] = {};
@@ -86,9 +85,6 @@ struct Sites {
 inline bool find_sites(const uint8_t* p, size_t n, Sites* s)
 {
     size_t o[4];
-    // 1. cells: lea rbx, [rbp + cells] / mov edi, 35937 / (nop) / loop: mov rcx, rbx / call ctor / add rbx, 16 /
-    //    sub rdi, 1 / jne loop; then two qword stores of r12, the count store and "mov rbx, [rbp + ..]" (rbx and rdi
-    //    are what the loop leaves: rdi = 0 is read, rbx is overwritten)
     static const Pattern lea = pattern("48 8D 9D ?? ?? ?? ?? BF 61 8C 00 00");
     static const Pattern loop = pattern("48 8B CB E8 ?? ?? ?? ?? 48 83 C3 10 48 83 EF 01 75 EE "
                                         "4C 89 65 ?? 4C 89 65 ?? 89 7D ?? 48 8B 5D ??");
@@ -115,8 +111,8 @@ inline bool find_sites(const uint8_t* p, size_t n, Sites* s)
     const int8_t cap = static_cast<int8_t>(p[ps + 5]), list = static_cast<int8_t>(p[ps + 9]);
     if (cap != list + 8) return false;
     const size_t found = rel32_target(p, ps + 0x2a);
-    static const Pattern found_code = pattern("?? 8D 04 ?? 33 D2 41 F7 F0"); // lea eax, [rcx + r12] / xor edx, edx / div r8d
-    static const Pattern missing_code = pattern("41 3B F8 75");               // cmp edi, r8d / jne
+    static const Pattern found_code = pattern("?? 8D 04 ?? 33 D2 41 F7 F0");
+    static const Pattern missing_code = pattern("41 3B F8 75");
     if (found >= n || !at(p, n, found, found_code) || !is_lea(found) || !at(p, n, ps + 0x30, missing_code)) return false;
     s->parts = ps, s->parts_found = found, s->parts_missing = ps + 0x30, s->part_list = list;
 
@@ -179,6 +175,67 @@ inline bool find_sites(const uint8_t* p, size_t n, Sites* s)
     return s->init < s->octree_calls[0] && s->octree_calls[0] < s->parts && s->parts < s->octree_calls[1] &&
            s->octree_calls[1] < s->entry_calls[0] && s->entry_calls[0] < s->blocks[0] && s->blocks[0] < s->entry_calls[1] &&
            s->entry_calls[1] < s->blocks[1];
+}
+
+// --- the two loops as a whole (area_damage_loops.h) ---------------------------------------------------------------------
+// Where each begins (after its test that there is a voxel at all) and goes on, and what it reads from the function's frame.
+struct Loops {
+    size_t one = 0, one_end = 0, two = 0, two_end = 0;
+    int32_t body = 0, middle[3] = {}, list = 0, group = 0;
+    uint8_t rest = 0;
+    static constexpr uint8_t kSize = 0x74, kLow = 0x78;
+    uint32_t parts_at = 0, inside_at = 0;                 // the body's octrees: their eight slots
+    uint32_t damage = 0, definition = 0, type = 0;        // part, part, definition
+    size_t grow_parts = 0, grow_blocks = 0;               // calls that make a list longer
+};
+inline bool find_loops(const uint8_t* p, size_t n, const Sites& s, Loops* l)
+{
+    size_t o[4];
+    auto one = [&](const char* what, size_t* at) { return find_all(p, n, pattern(what), o, 4) == 1 && (*at = o[0], true); };
+    size_t a = 0;
+    if (!one("8B 5C 24 74 44 8B CB 41 F7 D9 44 89 4C 24 78 45 8B C1 44 89 4C 24 6C 44 3B CB 0F 8D ?? ?? ?? ?? 41 8D 41 10 4C 63 D8 4C 89 5D ?? 49 6B C3 21", &a)) return false;
+    l->one = a + 32, l->one_end = rel32_target(p, a + 32);
+    if (l->one_end >= n || !at(p, n, l->one_end, pattern("45 33 ED 4C 89 6D ?? 4C 89 6D ?? 44 89 6D ?? 85 FF 0F 84"))) return false;
+    if (!one("44 8B 44 24 78 41 8B D0 89 54 24 70 8B 4C 24 74 44 3B C1 0F 8D ?? ?? ?? ?? 41 8D 40 10 48 98 48 89 45 ??", &a)) return false;
+    l->two = a + 25, l->two_end = rel32_target(p, a + 25);
+    if (l->two_end >= n || !at(p, n, l->two_end, pattern("41 8B DD 48 8B 7D ?? 8B 75 ?? 44 8B 75 ?? 44 8B 7D ?? 4C 8B A5"))) return false;
+    if (!at(p, n, l->two_end - 3, pattern("45 33 ED"))) return false;
+    l->rest = p[l->two_end + 6];
+    // the hit's voxel: its x and y are loaded back at the ends of the loops over y and x, its z before the loop over z
+    if (!one("44 8B 74 24 ?? 4C 8B 5D ?? 44 8B 4C 24 78 0F 8C", &a) && !one("44 8B 75 ?? 4C 8B 5D ?? 44 8B 4C 24 78 0F 8C", &a)) return false;
+    if (p[a + 2] != 0x75) return false;
+    l->middle[0] = static_cast<int8_t>(p[a + 3]);
+    if (!one("44 3B C3 44 8B 6D ?? 0F 8C", &a)) return false;
+    l->middle[1] = static_cast<int8_t>(p[a + 6]);
+    if (!one("44 0F AF D3 44 89 55 ?? 44 8B B5 ?? ?? ?? ?? 45 03 F5", &a)) return false;
+    l->middle[2] = load<int32_t>(p + a + 11);
+    if (find_all(p, n, pattern("4D 8D 82 ?? ?? ?? ?? 4D 85 C0"), o, 4) != 2) return false;
+    l->parts_at = load<uint32_t>(p + o[0] + 3), l->inside_at = load<uint32_t>(p + o[1] + 3);
+    for (int k = 0; k < 2; k++)
+        if (load<uint32_t>(p + s.octree_calls[k] - 4) + 8 != (k ? l->inside_at : l->parts_at) || o[k] > s.octree_calls[k]) return false;
+    if (!one("41 3B C2 0F 8D ?? ?? ?? ?? 4C 8B 55 ?? F3 0F 7E 75", &a) && !one("41 3B C2 0F 8D ?? ?? ?? ?? 4C 8B 55 ?? F2 0F 11 B5", &a)) return false;
+    l->body = static_cast<int8_t>(p[a + 12]);
+    if (find_all(p, n, pattern("48 8B 07 83 78 ?? 00 0F 86 ?? ?? ?? ?? 48 8B 40 ?? 83 B8 ?? ?? ?? ?? 00 0F 85"), o, 4) != 2) return false;
+    for (int k = 0; k < 2; k++) {
+        const uint32_t d = p[o[k] + 5], f = p[o[k] + 16], t = load<uint32_t>(p + o[k] + 19);
+        if (k && (d != l->damage || f != l->definition || t != l->type)) return false;
+        l->damage = d, l->definition = f, l->type = t;
+    }
+    l->list = s.part_list;
+    a = s.parts_missing;
+    if (!at(p, n, a, pattern("41 3B F8 75 ?? 43 8D 14 ?? 83 FA 20 B8 20 00 00 00 0F 42 D0 48 8D 4D ?? E8")) || static_cast<int8_t>(p[a + 23]) != s.part_list) return false;
+    l->grow_parts = a + 24;
+    for (int k = 0; k < 2; k++) {
+        a = s.blocks_missing[k];
+        if (!at(p, n, a, pattern("44 8B 43 08 45 3B C8 75 ?? 43 8D 14 ?? 83 FA 20 B8 20 00 00 00 0F 42 D0 48 8B CB E8"))) return false;
+        const size_t call = a + 27;
+        if (k && rel32_target(p, call + 5) != rel32_target(p, l->grow_blocks + 5)) return false;
+        l->grow_blocks = call;
+    }
+    // the breach group: what the entry lookups are given
+    a = s.entry_calls[0];
+    l->group = p[a - 4] == 0x48 && p[a - 2] == 0x4D ? static_cast<int8_t>(p[a - 1]) : load<int32_t>(p + a - 4);
+    return l->one < l->one_end && l->one_end < l->two && l->two < l->two_end && s.octree_calls[1] < l->one_end && s.parts > l->one;
 }
 
 struct Ring {
@@ -440,110 +497,157 @@ private:
     Level lv_[32] = {};
 };
 
-// --- stubs --------------------------------------------------------------------------------------------------------
-// All run with rsp 16-byte aligned at the site (the function's body, no pushes) and return through jmp [rip].
+struct StubFrame {
+    uint8_t* begin = nullptr;
+    uint8_t* end = nullptr;
+};
 
-// The cells' initialisation -> scope(): sub rsp, 0x20 / mov rax, fn / call rax / add rsp, 0x20 / xor edi, edi /
-// jmp [resume]. Nothing volatile is live there (the skipped loop called a function); rdi = 0 as the loop leaves it.
-constexpr size_t kInitStubSize = 40;
-inline void build_init_stub(uint8_t* out, uint64_t fn, uint64_t resume)
+struct StubEmit {
+    uint8_t* p;
+    void b(std::initializer_list<uint8_t> v)
+    {
+        for (uint8_t x : v) *p++ = x;
+    }
+    void q(uint64_t v) { memcpy(p, &v, 8), p += 8; }
+};
+
+constexpr size_t kInitStubSize = 64;
+inline void build_init_stub(uint8_t* out, uint64_t fn, uint64_t resume, StubFrame* f = nullptr)
 {
-    static const uint8_t code[] = {
-        0x48, 0x83, 0xEC, 0x20,             // 0  sub rsp, 0x20
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // 4  mov rax, fn
-        0xFF, 0xD0,                         // 14 call rax
-        0x48, 0x83, 0xC4, 0x20,             // 16 add rsp, 0x20
-        0x31, 0xFF,                         // 20 xor edi, edi
-        0xFF, 0x25, 0x02, 0, 0, 0,          // 22 jmp [rip + 2] -> 30
-        0xCC, 0xCC,                         // 28
-    };
-    static_assert(sizeof code == 30, "init stub");
-    memcpy(out, code, sizeof code);
-    memcpy(out + 6, &fn, 8);
-    memcpy(out + 30, &resume, 8);
-    memset(out + 38, 0xCC, 2);
+    StubFrame local;
+    if (!f) f = &local;
+    StubEmit e{stub_frame::enter(out, resume, &f->begin)};
+    e.b({0x48, 0xB8}), e.q(fn);
+    e.b({0xFF, 0xD0});
+    f->end = e.p = stub_frame::leave(e.p);
+    e.b({0x31, 0xFF});
+    e.b({0xFF, 0x25, 0x02, 0, 0, 0});
+    e.b({0xCC, 0xCC});
+    e.q(resume);
+    memset(e.p, 0xCC, kInitStubSize - size_t(e.p - out));
 }
 
-constexpr size_t kPartStubSize = 88;
-inline void build_part_stub(uint8_t* out, uint64_t fn, int8_t list, uint64_t found, uint64_t missing)
+constexpr size_t kPartStubSize = 112;
+inline void build_part_stub(uint8_t* out, uint64_t fn, int8_t list, uint64_t found, uint64_t missing, StubFrame* f = nullptr)
 {
+    StubFrame local;
+    if (!f) f = &local;
     const uint8_t l = static_cast<uint8_t>(list), c = static_cast<uint8_t>(list + 8);
-    const uint8_t code[] = {
-        0x41, 0x53,                         // 0  push r11
-        0x48, 0x83, 0xEC, 0x28,             // 2  sub rsp, 0x28
-        0x48, 0x8D, 0x4D, l,                // 6  lea rcx, [rbp + list]
-        0x48, 0x89, 0xF2,
-        0x41, 0x89, 0xF8,                   // 13 mov r8d, edi
-        0x45, 0x89, 0xE1,                   // 16 mov r9d, r12d
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // 19 mov rax, fn
-        0xFF, 0xD0,                         // 29 call rax
-        0x48, 0x83, 0xC4, 0x28,             // 31 add rsp, 0x28
-        0x41, 0x5B,                         // 35 pop r11
-        0x44, 0x8B, 0x45, c,                // 37 mov r8d, [rbp + list + 8]
-        0x4C, 0x8B, 0x4D, l,                // 41 mov r9, [rbp + list]
-        0x85, 0xC0,                         // 45 test eax, eax
-        0x78, 0x08,                         // 47 js 57
-        0x89, 0xC1,                         // 49 mov ecx, eax
-        0xFF, 0x25, 0x08, 0, 0, 0,          // 51 jmp [rip + 8] -> 65
-        0xFF, 0x25, 0x0A, 0, 0, 0,          // 57 jmp [rip + 10] -> 73
-        0xCC, 0xCC,                         // 63
-    };
-    static_assert(sizeof code == 65, "part stub");
-    memcpy(out, code, sizeof code);
-    memcpy(out + 21, &fn, 8);
-    memcpy(out + 65, &found, 8);
-    memcpy(out + 73, &missing, 8);
-    memset(out + 81, 0xCC, kPartStubSize - 81);
+    StubEmit e{out};
+    e.b({0x48, 0xB8}), e.q(found);
+    e.b({0x50});
+    f->begin = e.p;
+    e.b({0x41, 0x53});
+    e.b({0x48, 0x83, 0xEC, 0x20});
+    e.b({0x48, 0x8D, 0x4D, l});
+    e.b({0x48, 0x89, 0xF2});
+    e.b({0x41, 0x89, 0xF8});
+    e.b({0x45, 0x89, 0xE1});
+    e.b({0x48, 0xB8}), e.q(fn);
+    e.b({0xFF, 0xD0});
+    e.b({0x48, 0x83, 0xC4, 0x20});
+    f->end = e.p;
+    e.b({0x41, 0x5B});
+    e.b({0x48, 0x8D, 0x64, 0x24, 0x08});
+    e.b({0x44, 0x8B, 0x45, c});
+    e.b({0x4C, 0x8B, 0x4D, l});
+    e.b({0x85, 0xC0});
+    e.b({0x78, 0x08});                         // js missing
+    e.b({0x89, 0xC1});
+    e.b({0xFF, 0x25, 0x08, 0, 0, 0});
+    e.b({0xFF, 0x25, 0x0A, 0, 0, 0});
+    e.b({0xCC, 0xCC});
+    e.q(found);
+    e.q(missing);
+    memset(e.p, 0xCC, kPartStubSize - size_t(e.p - out));
 }
-
-constexpr size_t kBlockStubSize = 64;
-inline void build_block_stub(uint8_t* out, uint64_t fn, uint64_t found, uint64_t missing)
+inline const uint8_t* part_frame_info(stub_frame::Table& t)
 {
-    static const uint8_t code[] = {
-        0x48, 0x89, 0xD9,                   // 0  mov rcx, rbx
-        0x48, 0x89, 0xFA,
-        0x48, 0x83, 0xEC, 0x20,             // 6  sub rsp, 0x20
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // 10 mov rax, fn
-        0xFF, 0xD0,                         // 20 call rax
-        0x48, 0x83, 0xC4, 0x20,             // 22 add rsp, 0x20
-        0x84, 0xC0,                         // 26 test al, al
-        0x75, 0x0A,                         // 28 jnz 40
-        0x44, 0x8B, 0x4B, 0x10,             // 30 mov r9d, [rbx + 0x10]
-        0xFF, 0x25, 0x08, 0, 0, 0,          // 34 jmp [rip + 8] -> 48
-        0xFF, 0x25, 0x0A, 0, 0, 0,          // 40 jmp [rip + 10] -> 56
-        0xCC, 0xCC,                         // 46
-    };
-    static_assert(sizeof code == 48, "block stub");
-    memcpy(out, code, sizeof code);
-    memcpy(out + 12, &fn, 8);
-    memcpy(out + 48, &missing, 8);
-    memcpy(out + 56, &found, 8);
+    return t.info(stub_frame::Codes{}.alloc(6, 0x20).push(2, swml4::patch::unwind::r11), 6);
 }
 
-// The octree calls -> fn(tree, key, slot, origin, size) with r11 kept (the callers keep r11 across the call; the
-// game's lookup never writes it): push r11 / sub rsp, 0x30 / mov eax, [rsp + 0x60] (the 5th argument) /
-// mov [rsp + 0x20], eax / mov rax, fn / call rax / add rsp, 0x30 / pop r11 / ret
-constexpr size_t kOctreeThunkSize = 40;
+constexpr size_t kBlockStubSize = 96;
+inline void build_block_stub(uint8_t* out, uint64_t fn, uint64_t found, uint64_t missing, StubFrame* f = nullptr)
+{
+    StubFrame local;
+    if (!f) f = &local;
+    StubEmit e{out};
+    e.b({0x48, 0x89, 0xD9});
+    e.b({0x48, 0x89, 0xFA});
+    e.p = stub_frame::enter(e.p, missing, &f->begin);
+    e.b({0x48, 0xB8}), e.q(fn);
+    e.b({0xFF, 0xD0});
+    f->end = e.p = stub_frame::leave(e.p);
+    e.b({0x84, 0xC0});                         // test al, al
+    e.b({0x75, 0x0A});                         // jnz found
+    e.b({0x44, 0x8B, 0x4B, 0x10});
+    e.b({0xFF, 0x25, 0x08, 0, 0, 0});
+    e.b({0xFF, 0x25, 0x0A, 0, 0, 0});
+    e.b({0xCC, 0xCC});
+    e.q(missing);
+    e.q(found);
+    memset(e.p, 0xCC, kBlockStubSize - size_t(e.p - out));
+}
+
+constexpr size_t kOctreeThunkSize = 40, kOctreeThunkCode = 33;
 inline void build_octree_thunk(uint8_t* out, uint64_t fn)
 {
     static const uint8_t code[] = {
-        0x41, 0x53,                         // 0  push r11
-        0x48, 0x83, 0xEC, 0x30,             // 2  sub rsp, 0x30
-        0x8B, 0x44, 0x24, 0x60,             // 6  mov eax, [rsp + 0x60]
-        0x89, 0x44, 0x24, 0x20,             // 10 mov [rsp + 0x20], eax
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // 14 mov rax, fn
-        0xFF, 0xD0,                         // 24 call rax
-        0x48, 0x83, 0xC4, 0x30,             // 26 add rsp, 0x30
-        0x41, 0x5B,                         // 30 pop r11
+        0x41, 0x53,
+        0x48, 0x83, 0xEC, 0x30,
+        0x8B, 0x44, 0x24, 0x60,
+        0x89, 0x44, 0x24, 0x20,
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFF, 0xD0,
+        0x48, 0x83, 0xC4, 0x30,
+        0x41, 0x5B,
         0xC3,                               // 32 ret
     };
-    static_assert(sizeof code == 33, "octree thunk");
+    static_assert(sizeof code == kOctreeThunkCode, "octree thunk");
     memcpy(out, code, sizeof code);
     memcpy(out + 16, &fn, 8);
     memset(out + 33, 0xCC, kOctreeThunkSize - 33);
 }
+inline const uint8_t* octree_thunk_info(stub_frame::Table& t)
+{
+    return t.info(stub_frame::Codes{}.alloc(6, 0x30).push(2, swml4::patch::unwind::r11), 6);
+}
 
-// jmp [rip + 0] / target: for call sites retargeted to C++ (the entry lookup: nothing volatile is live after it).
+constexpr size_t kLoopStubSize = 128;
+inline void build_loop_stub(uint8_t* out, uint64_t fn, std::initializer_list<uint8_t> keep, uint64_t keep_at, std::initializer_list<uint8_t> done, uint64_t done_at,
+                            StubFrame* f)
+{
+    StubEmit e{out};
+    e.b({0x48, 0x89, 0xE9, 0x48, 0x89, 0xE2});
+    e.p = stub_frame::enter(e.p, keep_at, &f->begin);
+    e.b({0x48, 0xB8}), e.q(fn);
+    e.b({0xFF, 0xD0});
+    f->end = e.p = stub_frame::leave(e.p);
+    e.b({0x84, 0xC0, 0x75, static_cast<uint8_t>(keep.size() + 6)});
+    e.b(keep);
+    e.b({0xFF, 0x25}), e.p += 4;
+    uint8_t* to_keep = e.p;
+    e.b(done);
+    e.b({0xFF, 0x25}), e.p += 4;
+    uint8_t* to_done = e.p;
+    const int32_t a = static_cast<int32_t>(e.p - to_keep), b = static_cast<int32_t>(e.p + 8 - to_done);
+    memcpy(to_keep - 4, &a, 4), memcpy(to_done - 4, &b, 4);
+    e.q(keep_at), e.q(done_at);
+    memset(e.p, 0xCC, kLoopStubSize - size_t(e.p - out));
+}
+
+// The three of them (kLoopStubSize each) for an area damage function at fn.
+inline void build_loop_stubs(uint8_t* out, const Loops& l, uint64_t fn, uint64_t one, uint64_t two, uint64_t over, StubFrame (&f)[3])
+{
+    const auto list = [&](int at) { return static_cast<uint8_t>(l.list + at); };
+    build_loop_stub(out, one, {0x44, 0x8B, 0x4C, 0x24, Loops::kLow, 0x45, 0x8B, 0xC1, 0x31, 0xD2, 0x41, 0x8D, 0x41, 0x10, 0x4C, 0x63, 0xD8}, fn + l.one + 7,
+                    {0x8B, 0x7D, list(0x10), 0x44, 0x8B, 0x65, list(0xc)}, fn + l.one_end, &f[0]);
+    build_loop_stub(out + kLoopStubSize, two,
+                    {0x44, 0x8B, 0x44, 0x24, Loops::kLow, 0x41, 0x8B, 0xD0, 0x8B, 0x4C, 0x24, Loops::kSize, 0x41, 0x8D, 0x40, 0x10, 0x48, 0x98}, fn + l.two + 6, {},
+                    fn + l.two_end, &f[1]);
+    build_loop_stub(out + 2 * kLoopStubSize, over, {0x41, 0x8B, 0xDD, 0x48, 0x8B, 0x7D, l.rest}, fn + l.two_end + 7, {}, fn + l.two_end + 7, &f[2]);
+}
+
 constexpr size_t kJumpThunkSize = 16;
 inline void build_jump_thunk(uint8_t* out, uint64_t fn)
 {

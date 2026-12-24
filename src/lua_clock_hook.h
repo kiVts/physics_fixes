@@ -1,44 +1,29 @@
 #pragma once
-// Detours on audited code units that unlocked Lua accepts besides this mod's sink wrappers: this mod's own
-// _aligned_free, sprintf routing and string capacity detours when nothing else is chained behind them (own_alone), and the one other mod's detour: the SDK's flight-pass timer detour
-// (sdk/native_draw.h flight_timer_detour, installed by on_flight(), e.g. Realistic Aero's VLM overlay) on the game
-// timer. The SWML core's own clock hook is accepted separately (vehicle_mt.cpp lua_hook_ok).
-//
-// On every call the detour calls *next (what it hooked), then compares its own return address with *key and only on a
-// match runs its callback (the render thread's flight pass). Unlocked Lua reaches the timer only through the game
-// clock's two calls, which lie inside audited code in every audited build: when *key is outside
-// the audited code, the callback can't run on a Lua call and the detour only passes the call on.
-//
-// check() accepts a chain only when every hop is exactly this code (as MSVC /O2 builds the SDK header; only its five
-// RIP and TLS fields may differ), each hop's *key is outside the audited code, and the last hop's *next is MinHook's
-// trampoline (not in a loaded image) jumping back into the hooked unit. Anything else: unlocked Lua goes off.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 namespace lua_clock_hook {
-// flight_timer_detour: push rbx; sub rsp,30h; call [next]; mov rcx,[rsp+38h] (its return address); mov rbx,rax;
-// cmp rcx,[key]; jne out; (TLS renderer; callback; call rax); out: mov rax,rbx; add rsp,30h; pop rbx; ret
 inline constexpr uint8_t kFlightTimer[] = {
-    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30,                         // push rbx; sub rsp, 0x30
-    0xFF, 0x15, 0, 0, 0, 0,                                     // 06 call [rip+next]
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30,
+    0xFF, 0x15, 0, 0, 0, 0,
     0x48, 0x8B, 0x4C, 0x24, 0x38,
-    0x48, 0x8B, 0xD8,                                           // 11 mov rbx, rax
-    0x48, 0x3B, 0x0D, 0, 0, 0, 0,                               // 14 cmp rcx, [rip+key]
+    0x48, 0x8B, 0xD8,
+    0x48, 0x3B, 0x0D, 0, 0, 0, 0,
     0x75, 0x45,                                                 // 1b jne 0x62
-    0x8B, 0x15, 0, 0, 0, 0,                                     // 1d mov edx, [rip+_tls_index]
-    0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0x00, 0x00, 0x00,       // 23 mov rcx, gs:[0x58]
-    0xB8, 0, 0, 0, 0,                                           // 2c mov eax, secrel(renderer)
+    0x8B, 0x15, 0, 0, 0, 0,
+    0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0x00, 0x00, 0x00,
+    0xB8, 0, 0, 0, 0,
     0x48, 0x8B, 0x0C, 0xD1,
     0x48, 0x8B, 0x14, 0x08,
     0x48, 0x85, 0xD2, 0x74, 0x21,
-    0x48, 0x8B, 0x05, 0, 0, 0, 0,                               // 3e mov rax, [rip+callback]
-    0x48, 0x85, 0xC0, 0x74, 0x15,                               // 45 test rax, rax; je 0x5f
+    0x48, 0x8B, 0x05, 0, 0, 0, 0,
+    0x48, 0x85, 0xC0, 0x74, 0x15,
     0x48, 0x8D, 0x4C, 0x24, 0x20,
     0x48, 0x89, 0x54, 0x24, 0x20,
     0x48, 0xC7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xD0,                                                 // 5d call rax
-    0x48, 0x8B, 0xC3, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0xC3,       // 5f mov rax, rbx; add rsp, 0x30; pop rbx; ret
+    0xFF, 0xD0,
+    0x48, 0x8B, 0xC3, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0xC3,
 };
 inline constexpr size_t kFieldAt[] = {0x08, 0x17, 0x1F, 0x2D, 0x41}; // next, key, _tls_index, secrel, callback (4 bytes each)
 
@@ -60,8 +45,6 @@ inline bool flight_timer(const uint8_t* p, uintptr_t* next_slot, uintptr_t* key_
     return true;
 }
 
-// MinHook's trampoline for a hook on `unit`: the unit's first instructions (5 bytes or more, copied), then
-// jmp [rip+0]; dq back, with back just past them
 inline bool trampoline_into(const uint8_t* t, uintptr_t unit)
 {
     static constexpr uint8_t kJmp[6] = {0xFF, 0x25, 0, 0, 0, 0};

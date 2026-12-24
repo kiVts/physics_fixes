@@ -1,7 +1,7 @@
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
-#include "seabed_query_bindings.h"
+#include "seabed_query_select.h"
 #include <windows.h>
 #include <cstdint>
 
@@ -43,39 +43,36 @@ void cleanup_hook(Ptr tile) {
     original_cleanup(tile);
 }
 
-bool verify(uint32_t build, Ptr base) {
-    bool found = false;
-    for (const auto& binding : native::bindings) {
-        if (binding.build != build) continue;
-        found = true;
-        const auto* bytes = reinterpret_cast<const uint8_t*>(base + binding.rva);
-        uint64_t hash = 14695981039346656037ull;
-        for (uint32_t i = 0; i < binding.size; ++i) { hash ^= bytes[i]; hash *= 1099511628211ull; }
-        if (hash != binding.hash) return false;
-    }
-    return found;
+// The audited build whose rows hold on the running game (seabed_query_select.h), 0 if none or reading faulted.
+uint32_t matching_build() {
+    __try {
+        const auto* image = reinterpret_cast<const uint8_t*>(game_base());
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+        if (!image || dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+        return native::matching_build(image, nt->OptionalHeader.SizeOfImage, game_build());
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
 bool install_hooks(uint32_t build, Ptr base) {
-    Ptr query = 0, cleanup = 0;
-    for (const auto& binding : native::bindings) if (binding.build == build) {
-        if (binding.kind == native::Kind::query) query = base + binding.rva;
-        if (binding.kind == native::Kind::cleanup) cleanup = base + binding.rva;
-    }
+    const Ptr query = base + native::rva_of(build, native::Kind::query);
+    const Ptr cleanup = base + native::rva_of(build, native::Kind::cleanup);
     // The cleanup hook is inert until a query enters its thread-local scope.
-    return query && cleanup &&
-        hook_address(cleanup, reinterpret_cast<void*>(&cleanup_hook), reinterpret_cast<void**>(&original_cleanup)) &&
+    return hook_address(cleanup, reinterpret_cast<void*>(&cleanup_hook), reinterpret_cast<void**>(&original_cleanup)) &&
         hook_address(query, reinterpret_cast<void*>(&query_hook), reinterpret_cast<void**>(&original_query));
 }
 
 bool install() {
-    if (!verify(game_build(), game_base())) {
-        swlog("seabed query: unavailable, native ownership bindings differ");
+    const uint32_t rows = matching_build();
+    if (!rows) {
+        swlog("seabed query: unavailable, the game's code differs from every audited version (build %08x)", game_build());
         game_code_missing("the seabed query's audited functions (seabed_query_bindings.h)");
         return false;
     }
-    if (!install_hooks(game_build(), game_base())) return false;
-    swlog("seabed query: temporary collision meshes released after height sampling");
+    if (!install_hooks(rows, game_base())) return false;
+    if (rows == game_build()) swlog("seabed query: temporary collision meshes released after height sampling");
+    else swlog("seabed query: temporary collision meshes released after height sampling (build %08x runs the code audited on %08x)", game_build(), rows);
     return true;
 }
 HookRegistrar registration{{"seabed query memory", false, &install}};

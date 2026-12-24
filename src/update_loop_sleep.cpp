@@ -38,7 +38,7 @@ HANDLE g_timer = nullptr;
 double g_wake_ms = 14.0;                 // for the game's 16 ms spin; shifted by the live spin target below
 constexpr double kLatest = 15.0;
 constexpr double kWakeMax = 14.0, kWakeMin = 10.0;
-const volatile uint8_t* g_spin_imm = nullptr; // the spin's CMP EAX,imm8 (null: assume 16)
+const volatile uint8_t* g_spin_imm = nullptr;
 
 // Update thread only.
 uint64_t g_loops = 0;
@@ -138,7 +138,6 @@ bool install()
     g_sleep = GetPrivateProfileIntW(L"cpu", L"update_loop_sleep", 1, settings_ini()) != 0;
     g_adaptive_slow_log=train_config_options::read(settings_ini()).enabled;
     QueryPerformanceFrequency(&g_freq);
-    // The spin's target: after CALL clock, SUB EAX,start; CMP EAX,imm8; JB (as network_fixes' loop_spin.cpp checks it).
     if (game_addrs_layout_ok() && resolve(kResolveUpdateLoop) && addrs().update_loop_ok) {
         const uint8_t* ret = reinterpret_cast<const uint8_t*>(addrs().ret_loop_spin);
         if (ret && ret[0] == 0x2B && (ret[1] & 0xF8) == 0xC0 && ret[2] == 0x83 && ret[3] == 0xF8 && ret[5] == 0x72)

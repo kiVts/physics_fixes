@@ -4,8 +4,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <unordered_map>
 #include <vector>
+
+#include "cell_lists.h"
 
 namespace body_contain {
 
@@ -27,13 +28,13 @@ inline uint64_t cell_key(int64_t x, int64_t y, int64_t z)
 }
 
 struct Grid {
-    std::unordered_map<uint64_t, std::vector<uint32_t>> cells; // body indices, ascending
-    std::vector<uint32_t> big;                                  // ascending
+    CellLists cells;           // body indices, ascending
+    std::vector<uint32_t> big; // ascending
     std::vector<uint32_t> scratch;
 
     void build(const std::vector<Body>& bodies)
     {
-        cells.clear(); // keeps its buckets; cells bodies left would otherwise pile up (and be walked) for the session
+        cells.start();
         big.clear();
         for (uint32_t i = 0; i < bodies.size(); i++) {
             const Body& b = bodies[i];
@@ -55,7 +56,7 @@ struct Grid {
             }
             for (int64_t x = lo[0]; x <= hi[0]; x++)
                 for (int64_t y = lo[1]; y <= hi[1]; y++)
-                    for (int64_t z = lo[2]; z <= hi[2]; z++) cells[cell_key(x, y, z)].push_back(i);
+                    for (int64_t z = lo[2]; z <= hi[2]; z++) cells.add(cell_key(x, y, z), i);
         }
     }
 
@@ -63,20 +64,14 @@ struct Grid {
     const std::vector<uint32_t>& query(const double p[3])
     {
         scratch.clear();
-        const std::vector<uint32_t>* c = nullptr;
-        if (std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) {
-            auto it = cells.find(cell_key(cell_of(p[0]), cell_of(p[1]), cell_of(p[2])));
-            if (it != cells.end()) c = &it->second;
-        } else {
-            // a point the grid can't place: every body is a candidate (as in the full walk)
-            return scratch;
-        }
-        if (!c || c->empty()) {
-            scratch = big;
-            return scratch;
-        }
-        scratch.resize(c->size() + big.size());
-        std::merge(c->begin(), c->end(), big.begin(), big.end(), scratch.begin());
+        // a point the grid can't place: every body is a candidate (as in the full walk; the caller sees to that)
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return scratch;
+        auto b = big.begin();
+        cells.each(cell_key(cell_of(p[0]), cell_of(p[1]), cell_of(p[2])), [&](uint32_t i) {
+            while (b != big.end() && *b < i) scratch.push_back(*b++);
+            scratch.push_back(i);
+        });
+        scratch.insert(scratch.end(), b, big.end());
         return scratch;
     }
 };
@@ -141,12 +136,12 @@ template <size_t N> const uint8_t* find_fields(const uint8_t* b, const uint8_t* 
 inline bool read_fields(const uint8_t* b, const uint8_t* e, Fields& f)
 {
     constexpr uint16_t W = 0x100;
-    const uint16_t clear[] = {0x48, 0xC7, 0x86, W, W, W, W, 0, 0, 0, 0};    // mov qword [rsi+RES], 0
-    const uint16_t ids[] = {0x8B, 0x87, W, W, W, W, 0x3B, 0x86, W, W, W, W}; // mov eax,[rdi+ID]; cmp eax,[rsi+ID]
+    const uint16_t clear[] = {0x48, 0xC7, 0x86, W, W, W, W, 0, 0, 0, 0};
+    const uint16_t ids[] = {0x8B, 0x87, W, W, W, W, 0x3B, 0x86, W, W, W, W};
     const uint16_t test[] = {0x48, 0x8D, 0x8F, W, W, W, W, 0x48, 0x8B, 0x96, W, W, W, W, 0x48, 0x83, 0xC2, 0x78};
     const uint16_t cell[] = {0x8B, 0x87, W, W, W, W, 0x03, 0x45, 0x84, 0x33, 0xD2, 0xF7, 0xB7, W, W, W, W, 0x48, 0x8B, 0x87,
                              W, W, W, W, 0x48, 0x8B, 0x0C, 0xD0, 0x48, 0x89, 0x8E, W, W, W, W};
-    const uint16_t value[] = {0xF3, 0x0F, 0x11, 0x86, W, W, W, W};                         // movss [rsi+RES+8], xmm0
+    const uint16_t value[] = {0xF3, 0x0F, 0x11, 0x86, W, W, W, W};
     const uint16_t rigid2[] = {0x48, 0x8B, 0x8F, W, W, W, W, 0x48, 0x8B, 0x86, W, W, W, W}; // both bodies' rigids
     const uint16_t vel[] = {0xF3, 0x0F, 0x11, 0xBE, W, W, W, W, 0xF3, 0x0F, 0x11, 0xB6, W, W, W, W,
                             0xF3, 0x0F, 0x11, 0xA6, W, W, W, W}; // the velocity at RES+0xc..

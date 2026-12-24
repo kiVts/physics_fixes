@@ -1,15 +1,5 @@
-// Shared worker pool for the physics thread's parallel phases.
-//
-// Broadphase searches (broadphase_mt), collision pairs (mt_dispatch) and the solver (solver_log) each had their own
-// pool of 5 threads sleeping on a condition variable: 9 cold wake-ups per tick (3 phases x 3 sub-steps), each tens of
-// microseconds before the first worker starts, while 15 threads competed for cores with the update thread's vehicle and
-// render-prep pools. Now one pool runs all three. After a phase its workers keep spinning for [physics_pool] spin_us
-// (the next phase of the same sub-step usually starts within that), then sleep.
-//
-// Jobs are published seqlock style: the caller writes fn / ctx / helpers, then bumps the generation; a worker reads the
-// generation, the job, and the generation again. Only workers with slot <= helpers run it, and the caller waits for
-// exactly those, so a job can't be overwritten while a participant still needs it.
 
+#include "cpus.h"
 #include "phys_pool.h"
 #include "join_wait.h"
 
@@ -25,11 +15,20 @@
 #include <cstdint>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace {
 
+constexpr int kSpinUs = 0;
 int g_threads = 1; // including the physics thread
-uint64_t g_spin_cycles = 0;
+std::atomic<uint64_t> g_spin_cycles{0};
+uint64_t g_spin_cfg = 0;
+int g_spin_ab = 0;
+std::vector<int> g_spin_cycle; // us
+ULONGLONG g_spin_cycle_ms = 30000;
+double g_cycles_per_us = 0;
+ULONGLONG g_spin_win = 0;
+uint64_t g_spin_runs = 0;
 
 std::atomic<uint64_t> g_gen{0}, g_job_gen{0}; // g_job_gen: generation the job fields belong to (0 while written)
 std::atomic<void (*)(int, void*)> g_fn{nullptr};
@@ -43,7 +42,7 @@ void worker_main(int slot)
     world_mark_reader_thread(); // the solver's units call body_group()
     uint64_t seen = 0;
     for (;;) {
-        uint64_t deadline = __rdtsc() + g_spin_cycles;
+        uint64_t deadline = __rdtsc() + g_spin_cycles.load(std::memory_order_relaxed);
         while (g_gen.load(std::memory_order_acquire) == seen) {
             if (__rdtsc() < deadline) {
                 _mm_pause();
@@ -82,10 +81,9 @@ void start()
 {
     const wchar_t* ini = settings_ini();
     int threads = static_cast<int>(GetPrivateProfileIntW(L"physics_pool", L"threads", 0, ini));
-    int hw = static_cast<int>(std::thread::hardware_concurrency());
-    if (threads <= 0) threads = std::min(hw - 2, 6);
+    if (threads <= 0) threads = auto_threads(6);
     g_threads = std::max(1, std::min(threads, 16));
-    int spin_us = static_cast<int>(GetPrivateProfileIntW(L"physics_pool", L"spin_us", 200, ini));
+    int spin_us = static_cast<int>(GetPrivateProfileIntW(L"physics_pool", L"spin_us", kSpinUs, ini));
     LARGE_INTEGER f, q0, q1;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&q0);
@@ -93,9 +91,24 @@ void start()
     Sleep(10);
     QueryPerformanceCounter(&q1);
     double cyc_per_us = double(__rdtsc() - t0) / (double(q1.QuadPart - q0.QuadPart) * 1e6 / double(f.QuadPart));
-    g_spin_cycles = static_cast<uint64_t>(std::max(0, spin_us) * cyc_per_us);
+    g_spin_cfg = static_cast<uint64_t>(std::max(0, spin_us) * cyc_per_us);
+    g_spin_cycles.store(g_spin_cfg);
+    g_spin_ab = static_cast<int>(GetPrivateProfileIntW(L"lab", L"pool_spin_ab", 0, ini));
+    if (g_spin_ab) swlog("physics pool: [lab] pool_spin_ab: no spin in the ON halves of a 45 s A/B (\"pool spin 5s\" lines)");
+    g_cycles_per_us = cyc_per_us;
+    wchar_t cycle[128] = L"";
+    GetPrivateProfileStringW(L"lab", L"pool_spin_cycle", L"", cycle, 128, ini);
+    for (const wchar_t* c = cycle; *c;) {
+        wchar_t* end = nullptr;
+        const long us = wcstol(c, &end, 10);
+        if (end == c) break;
+        g_spin_cycle.push_back(static_cast<int>(std::clamp(us, 0L, 10000L)));
+        c = *end ? end + 1 : end;
+    }
+    g_spin_cycle_ms = 1000ull * std::max(5u, GetPrivateProfileIntW(L"lab", L"pool_spin_cycle_s", 30, ini));
+    if (!g_spin_cycle.empty()) g_spin_ab = 2;
     for (int s = 1; s < g_threads; s++) std::thread(worker_main, s).detach();
-    swlog("physics pool: %d threads (physics thread + %d workers) shared by broadphase, collision pairs and solver; spin %d us", g_threads,
+    swlog("physics pool: %d threads (physics thread + %d workers) shared by broadphase, collision pairs and solver; awake for %d us after a job", g_threads,
           g_threads - 1, spin_us);
 }
 
@@ -115,6 +128,23 @@ void phys_pool_run(int helpers, void (*fn)(int slot, void* ctx), void* ctx)
     if (helpers == 0) return fn(0, ctx);
     bool expected = false;
     if (!g_busy.compare_exchange_strong(expected, true)) return fn(0, ctx); // another thread has the pool: work alone
+    if (g_spin_ab) {
+        const ULONGLONG now = GetTickCount64();
+        const bool on = (now / 45000) % 2 == 1;
+        const int us = g_spin_ab == 2 ? g_spin_cycle[size_t(now / g_spin_cycle_ms) % g_spin_cycle.size()] : 0;
+        g_spin_cycles.store(g_spin_ab == 2 ? static_cast<uint64_t>(us * g_cycles_per_us) : on ? 0 : g_spin_cfg, std::memory_order_relaxed);
+        g_spin_runs++;
+        if (!g_spin_win) g_spin_win = now;
+        if (now - g_spin_win >= 5000) {
+            if (g_spin_ab == 2)
+                swlog("pool spin 5s: %d us, %llu pool runs", us, static_cast<unsigned long long>(g_spin_runs));
+            else
+                swlog("pool spin 5s: A/B, phase %s, %llu pool runs, workers spin %s", on ? "ON" : "off",
+                      static_cast<unsigned long long>(g_spin_runs), on ? "never" : "after each job");
+            g_spin_win = now;
+            g_spin_runs = 0;
+        }
+    }
     uint64_t next = g_gen.load(std::memory_order_relaxed) + 1;
     g_job_gen.store(0); // seq_cst: a worker still reading the previous job sees the change and retries
     g_fn.store(fn, std::memory_order_release);
