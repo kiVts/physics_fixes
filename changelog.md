@@ -1,3 +1,5 @@
+0.33.0: Objects no longer fly off when joining; fewer freezes on servers and workbenches.
+
 0.32.2: Faster servers; saves no longer empty vehicles; forest fires visible; fast saves optional.
 
 0.32.1: No black lines with MSAA and motion blur; camera screens cost less.
