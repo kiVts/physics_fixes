@@ -1,3 +1,5 @@
+0.34.0: Much faster multiplayer, most of all on slower PCs; fewer crashes, less memory.
+
 0.33.0: Objects no longer fly off when joining; fewer freezes on servers and workbenches.
 
 0.32.2: Faster servers; saves no longer empty vehicles; forest fires visible; fast saves optional.
