@@ -1,3 +1,5 @@
+0.34.1: Players and doors stay with distant vehicles; two clashes with SWQoL fixed.
+
 0.34.0: Much faster multiplayer, most of all on slower PCs; fewer crashes, less memory.
 
 0.33.0: Objects no longer fly off when joining; fewer freezes on servers and workbenches.
